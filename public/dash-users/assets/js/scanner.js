@@ -28,19 +28,21 @@
   var SCREENER_BASE = 'https://small-disk-18d3stock-proxy.osamaanit.workers.dev';
   var SCALP_DEFAULT = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev';
 
-  var K_FILTERS = 'mh_global_scan_filters_v1';
+  var K_FILTERS = 'mh_global_scan_filters_v2';
   var K_LAST = 'mh_global_scan_last_v1';
+  var K_MODE = 'mh_global_scan_mode_v2';   // signals | all
+  var K_ALERT = 'mh_global_scan_alert_v1'; // 1 | 0
 
   var POLL_MS = 60000;       // دورة التحديث
   var STALE_MS = 180000;     // بعد كده النتيجة تعتبر قديمة
-  var MAX_CANDIDATES = 25;   // أقصى مرشحين من سكانر السوق
-  var MAX_ROWS = 10;         // أقصى صفوف في الجدول
+  var MAX_CANDIDATES = 100;   // أقصى مرشحين من سكانر السوق
+  var MAX_ROWS = 15;         // أقصى صفوف في الجدول
   var GROUP = 3;             // رموز في الطلب الواحد للـ /api/scan
   var PARALLEL = 4;          // طلبات متوازية
   var RETRY_MS = 1800;       // مهلة إعادة محاولة اللي لسه بيتحسب
   var MAX_RETRIES = 2;
 
-  var DEFAULTS = { priceMin: 1, priceMax: 20, volMin: 500000, chgMin: 3, scoreMin: 55 };
+  var DEFAULTS = { priceMin: 1, priceMax: 50, volMin: 500000, chgMin: 3, scoreMin: 55 };
 
   var S = {
     filters: DEFAULTS,
@@ -57,6 +59,9 @@
     lastErr: '',
     lastOk: 0,        // وقت آخر مسح ناجح (ms)
     firstSnap: true,
+    mode: 'all',        // يبدأ بعرض المرشحين والإشارات بدل إخفاء الفرص المبكرة
+    alertOn: true,     // صوت + إشعار لما تظهر إشارة دخول جديدة
+    passingCount: 0,
     seen: {},         // sym -> وقت آخر إشارة اتنبهنا عليها
     flash: {}         // sym -> آخر لحظة نضيء فيها الصف
   };
@@ -307,7 +312,7 @@
   // ------------------------------ الدورة ------------------------------
   function scan(force) {
     if (S.busy) { S.again = true; return; }
-    if (document.hidden && !force) return;
+    // مفيش قفلة لما التاب يبقى في الخلفية — لازم يفضل بيسكان عشان التنبيه يشتغل
 
     var f = readFilterInputs();
     S.busy = true;
@@ -352,9 +357,97 @@
     if (S.timer) clearTimeout(S.timer);
     S.timer = setTimeout(function () {
       S.timer = null;
-      if (document.hidden) { schedule(POLL_MS); return; }
-      scan(false);
+      scan(false);   // بيسكان حتى لو التاب في الخلفية — عشان التنبيه يوصل
     }, Math.max(15000, ms || POLL_MS));
+  }
+
+  // --------------------------- التنبيه ---------------------------
+  var audioCtx = null;
+  var titleTimer = null;
+  var titleBase = '';
+
+  function loadAlert() {
+    try {
+      var v = localStorage.getItem(K_ALERT);
+      if (v === '0') S.alertOn = false;
+      else if (v === '1') S.alertOn = true;
+    } catch (e) {}
+  }
+
+  function saveAlert() {
+    try { localStorage.setItem(K_ALERT, S.alertOn ? '1' : '0'); } catch (e) {}
+  }
+
+  function audio() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended' && audioCtx.resume) audioCtx.resume();
+      return audioCtx;
+    } catch (e) { return null; }
+  }
+
+  function beep() {
+    var ctx = audio();
+    if (!ctx) return;
+    [0, 0.22, 0.44].forEach(function (t, i) {
+      try {
+        var o = ctx.createOscillator();
+        var g = ctx.createGain();
+        o.type = 'sine';
+        o.frequency.value = i === 2 ? 1180 : 880;
+        g.gain.setValueAtTime(0.0001, ctx.currentTime + t);
+        g.gain.exponentialRampToValueAtTime(0.35, ctx.currentTime + t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + t + 0.16);
+        o.connect(g);
+        g.connect(ctx.destination);
+        o.start(ctx.currentTime + t);
+        o.stop(ctx.currentTime + t + 0.18);
+      } catch (e) {}
+    });
+  }
+
+  function flashTitle(fresh) {
+    if (titleTimer || typeof document === 'undefined') return;
+    titleBase = document.title;
+    var on = false;
+    titleTimer = setInterval(function () {
+      on = !on;
+      document.title = on ? '🔔 ' + fresh.join(' ') + ' — إشارة دخول' : titleBase;
+    }, 1200);
+    setTimeout(function () {
+      if (titleTimer) {
+        clearInterval(titleTimer);
+        titleTimer = null;
+        document.title = titleBase;
+      }
+    }, 60000);
+  }
+
+  function notify(fresh) {
+    try {
+      if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+      var n = new Notification('إشارة دخول: ' + fresh.join(' · '), {
+        body: 'Scalp Pro · ' + new Date().toLocaleTimeString('en-GB', { hour12: false }),
+        tag: 'gs-signal'
+      });
+      setTimeout(function () { try { n.close(); } catch (e) {} }, 20000);
+    } catch (e) {}
+  }
+
+  function alertNew(fresh) {
+    if (!S.alertOn || !fresh || !fresh.length) return;
+    beep();
+    flashTitle(fresh);
+    notify(fresh);
+  }
+
+  function paintAlertBtn() {
+    var b = $('gsAlertBtn');
+    if (!b) return;
+    b.textContent = S.alertOn ? '🔔 تنبيه شغال' : '🔕 تنبيه مقفول';
+    b.className = 'btn btn-sm fw-semibold ' + (S.alertOn ? 'btn-outline-warning' : 'btn-outline-secondary');
   }
 
   // --------------------------- إشارات جديدة ---------------------------
@@ -375,6 +468,7 @@
     if (fresh.length) {
       var until = Date.now() + 90000;
       fresh.forEach(function (s) { S.flash[s] = until; });
+      alertNew(fresh);
     }
   }
 
@@ -427,6 +521,7 @@
     if (Date.now() - S.lastOk > STALE_MS) return 'stale';
     if (!S.askedCand) return 'no-candidates';
     if (!S.computedCount) return S.pending ? 'partial' : 'nodata';
+    if (S.mode !== 'all' && !shown.length && S.passingCount > 0) return 'empty-signals';
     if (!shown.length) return 'empty-ok';
     if (S.pending) return 'partial';
     return 'ok';
@@ -435,6 +530,7 @@
   var STATE_UI = {
     'ok': { badge: 'محدّث', cls: 'bg-success', tone: 'success' },
     'empty-ok': { badge: 'مسح ناجح · مفيش عدّى', cls: 'bg-success-subtle text-success border border-success-subtle', tone: 'success' },
+    'empty-signals': { badge: 'مفيش إشارة دلوقتي', cls: 'bg-info-subtle text-info border border-info-subtle', tone: 'info' },
     'error': { badge: 'مش قادر أسكان', cls: 'bg-danger', tone: 'danger' },
     'stale': { badge: 'بيانات قديمة', cls: 'bg-warning text-dark', tone: 'warning' },
     'nodata': { badge: 'نقص بيانات من المصدر', cls: 'bg-warning text-dark', tone: 'warning' },
@@ -451,6 +547,11 @@
       return 'مسح ناجح الساعة ' + okAt + ' · اتحسب ' + counts
         + (S.noData ? ' (' + S.noData + ' رجعوا بدون بيانات كفاية)' : '')
         + ' — مفيش ولا واحد عدّى شروط العرض (إشارة، أو صفقة مفتوحة، أو سكور ' + f.scoreMin + '+).';
+    }
+    if (state === 'empty-signals') {
+      return 'مسح ناجح الساعة ' + okAt + ' · اتحسب ' + counts
+        + (S.noData ? ' (' + S.noData + ' رجعوا بدون بيانات كفاية)' : '')
+        + ' — مفيش إشارة دخول لحد دلوقتي. فيه ' + S.passingCount + ' مرشح عدّى السكور ومستني (دوس "عرض المرشحين").';
     }
     if (state === 'error') {
       var old = Object.keys(S.rows).length
@@ -479,6 +580,29 @@
   }
 
   // ------------------------------ العرض ------------------------------
+  function isSignal(r) {
+    return !!(r && r.sym && (r.signalNow || num(r.dir) > 0));
+  }
+
+  function paintModeBtn() {
+    var btn = $('gsModeBtn');
+    if (btn) {
+      if (S.mode === 'all') {
+        btn.textContent = '⚡ الإشارات بس';
+        btn.className = 'btn btn-sm btn-outline-success fw-semibold';
+      } else {
+        btn.textContent = '👀 عرض المرشحين (' + S.passingCount + ')';
+        btn.className = 'btn btn-sm btn-outline-secondary fw-semibold';
+      }
+    }
+    var hint = $('gsTableHint');
+    if (hint) {
+      hint.textContent = S.mode === 'all'
+        ? 'الجدول: كل اللي عدّى شروط Scalp Pro (حد أقصى 10 صفوف)'
+        : 'الجدول: الإشارات بس (حد أقصى 10 صفوف)';
+    }
+  }
+
   function sigCell(r) {
     if (!r) return '<span class="text-body-secondary">…</span>';
     if (r.signalNow) return '<span class="badge bg-warning text-dark fw-bold">شراء الآن</span>';
@@ -492,12 +616,14 @@
     if (!body) return;
 
     var f = S.filters;
-    var list = ordered(Object.keys(S.rows).map(function (k) { return S.rows[k]; }), S.info, f, MAX_ROWS);
+    var all = ordered(Object.keys(S.rows).map(function (k) { return S.rows[k]; }), S.info, f, 999);
+    S.passingCount = all.length;
+    var list = (S.mode === 'all' ? all : all.filter(isSignal)).slice(0, MAX_ROWS);
     var state = computeState(list);
     var ui = STATE_UI[state] || STATE_UI.never;
 
     var badge = $('gsCountBadge');
-    if (badge) badge.textContent = list.length + ' سهم';
+    if (badge) badge.textContent = S.mode === 'all' ? (list.length + ' سهم') : (list.length + ' إشارة');
 
     var stateBadge = $('gsStateBadge');
     if (stateBadge) {
@@ -519,7 +645,7 @@
     }
 
     var wrap = $('gsTableWrap');
-    var showTable = list.length > 0 || state === 'empty-ok';
+    var showTable = list.length > 0 || state === 'empty-ok' || state === 'empty-signals';
     if (wrap) {
       if (showTable) wrap.classList.remove('d-none');
       else wrap.classList.add('d-none');
@@ -533,6 +659,8 @@
     if (!list.length) {
       if (state === 'empty-ok') {
         body.innerHTML = '<tr><td colspan="8" class="text-center text-body-secondary py-4">مفيش حاجة عدّت الشروط دلوقتي</td></tr>';
+      } else if (state === 'empty-signals') {
+        body.innerHTML = '<tr><td colspan="8" class="text-center text-body-secondary py-4">مفيش إشارة دلوقتي — ' + S.passingCount + ' مرشح مستني</td></tr>';
       } else {
         body.innerHTML = '';
       }
@@ -577,6 +705,9 @@
       meta.textContent = parts.length ? parts.join(' · ') : '—';
     }
 
+    paintModeBtn();
+    paintAlertBtn();
+
     var lastOk = $('gsLastOk');
     if (lastOk) lastOk.textContent = S.lastOk ? stamp(S.lastOk) : '—';
 
@@ -614,6 +745,17 @@
     } catch (e) {}
   }
 
+  function loadMode() {
+    try {
+      var m = localStorage.getItem(K_MODE);
+      if (m === 'all' || m === 'signals') S.mode = m;
+    } catch (e) {}
+  }
+
+  function saveMode() {
+    try { localStorage.setItem(K_MODE, S.mode); } catch (e) {}
+  }
+
   function openChart(sym) {
     if (typeof window.updateLiveChart === 'function') {
       window.updateLiveChart(sym, true);
@@ -632,6 +774,8 @@
     if (!$('gsSection')) return;
 
     loadFilters();
+    loadMode();
+    loadAlert();
     loadLast();
 
     var debounce = null;
@@ -667,6 +811,40 @@
       });
     }
 
+    var scanBtn = $('gsScanBtn');
+    if (scanBtn && scanBtn.parentNode && !$('gsModeBtn')) {
+      var modeBtn = document.createElement('button');
+      modeBtn.type = 'button';
+      modeBtn.id = 'gsModeBtn';
+      modeBtn.className = 'btn btn-sm btn-outline-secondary fw-semibold';
+      modeBtn.addEventListener('click', function () {
+        S.mode = S.mode === 'all' ? 'signals' : 'all';
+        saveMode();
+        paint();
+      });
+      scanBtn.parentNode.insertBefore(modeBtn, scanBtn);
+    }
+
+    if (scanBtn && scanBtn.parentNode && !$('gsAlertBtn')) {
+      var bell = document.createElement('button');
+      bell.type = 'button';
+      bell.id = 'gsAlertBtn';
+      bell.className = 'btn btn-sm fw-semibold btn-outline-warning';
+      bell.addEventListener('click', function () {
+        S.alertOn = !S.alertOn;
+        saveAlert();
+        if (S.alertOn) {
+          audio();
+          beep();
+          try {
+            if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission();
+          } catch (e) {}
+        }
+        paintAlertBtn();
+      });
+      scanBtn.parentNode.insertBefore(bell, scanBtn);
+    }
+
     var body = $('gsScanBody');
     if (body) {
       body.addEventListener('click', function (e) {
@@ -692,6 +870,10 @@
       scalpScan: scalpScan,
       passes: passes,
       ordered: ordered,
+      isSignal: isSignal,
+      alertNew: alertNew,
+      beep: beep,
+      paintModeBtn: paintModeBtn,
       rank: rank,
       mergeFilters: mergeFilters,
       computeState: computeState,
