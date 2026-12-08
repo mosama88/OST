@@ -1,829 +1,713 @@
 /* ============================================================================
-   ULTRA MOMO PRO TERMINAL v7.4 ($1-$20 ONLY + GREEN/RED TREND COLORING)
-   يدعم البحث بنطاق السعر، الفوليوم، الـ Free Float، والبلد + جدول ناطق مستقل
-   + أخضر = بريك أوت / مومنتم صاعد | أحمر = كسر / هبوط — للأسهم من 1 إلى 20 دولار فقط
+   global-scanner.js — اسكانر السوق (أسهم أمريكية من TradingView → Scalp Pro)
+   ----------------------------------------------------------------------------
+   الخطوات في كل دورة:
+     1) TradingView screener على /scan في stock-proxy: فلتر السوق (سعر، فوليوم،
+        تغير%، النوع=stock) وترتيب بالنسبة المئوية → لغاية 25 مرشح.
+     2) المرشحين على /api/scan في worker الـ Scalp Pro (نفس حسابات watchlist-pro)
+        بدفعات صغيرة ومتوازية عشان الرد يرجع كامل في ثانية تقريباً.
+     3) بيعرض بس اللي عدّى شروط Scalp Pro: إشارة الآن، أو صفقة مفتوحة، أو سكور
+        >= العتبة (افتراضي 55). حد أقصى 10 صفوف مرتبين بالإشارة ثم السكور.
+
+   حالات منفصلة عشان الفشل مايتلبسش على "مفيش إشارات":
+     ok        = مسح ناجح وفيه صفوف
+     empty-ok  = مسح ناجح ومفيش ولا سهم عدّى (حالة سليمة)
+     error     = نداء سكانر السوق أو الـ worker فشل
+     stale     = آخر نتيجة ناجحة قديمة (أكبر من 3 دقايق)
+     nodata    = المصدر رجّع "مفيش بيانات كفاية" لكل المرشحين
+     partial   = المسح لسه ناقص (مرشحين لسه بيتحسبوا على الـ worker)
+     never     = لسه مفيش مسح ناجح من أول ما الصفحة اتفتحت
+
+   - الكاش (localStorage) بيتحمّل كـ "بيانات قديمة" ومابيتكتبش فوقه نتيجة فاشلة.
+   - مفيش أي مفتاح API هنا؛ الحساب كله في الـ workers.
+   - الضغط على أي صف بيفتح السهم في الشارت (updateLiveChart من chart.js).
 ============================================================================ */
 (function () {
   "use strict";
 
-  var tbody = document.getElementById('scannerRows');
-  var panelsEl = document.getElementById('scannerPanels');
-  if (!tbody && !panelsEl) return;
+  var SCREENER_BASE = 'https://small-disk-18d3stock-proxy.osamaanit.workers.dev';
+  var SCALP_DEFAULT = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev';
 
-  var scanBtn = document.getElementById('scannerBtn');
-  var stopBtn = document.getElementById('scannerStop');
-  var statusEl = document.getElementById('scannerStatus');
-  var lastUpdate = document.getElementById('scannerLastUpdate');
-  var countEl = document.getElementById('scannerCount');
-  var autoEl = document.getElementById('scannerAuto');
-  var soundEl = document.getElementById('scannerSound');
+  var K_FILTERS = 'mh_global_scan_filters_v1';
+  var K_LAST = 'mh_global_scan_last_v1';
 
-  // عناصر الفلاتر
-  var fPriceMin = document.getElementById('filterPriceMin');
-  var fPriceMax = document.getElementById('filterPriceMax');
-  var fVolumeMin = document.getElementById('filterVolumeMin');
-  var fVolumeMax = document.getElementById('filterVolumeMax');
-  var fFloatMin = document.getElementById('filterFloatMin');
-  var fFloatMax = document.getElementById('filterFloatMax');
-  var fCountry = document.getElementById('filterCountry');
-  var fCapMin = document.getElementById('filterMarketCapMin');
-  var fChangeMin = document.getElementById('filterChangeMin');
-  var fRvolMin = document.getElementById('filterRvolMin');
-  var fMarket = document.getElementById('filterMarket');
-  var fLimit = document.getElementById('filterLimit');
-  var fVerdict = document.getElementById('filterVerdict');
-  var fSort = document.getElementById('filterSort');
-  var fRows = document.getElementById('filterPanelRows');
-  var resetBtn = document.getElementById('scannerReset');
+  var POLL_MS = 60000;       // دورة التحديث
+  var STALE_MS = 180000;     // بعد كده النتيجة تعتبر قديمة
+  var MAX_CANDIDATES = 25;   // أقصى مرشحين من سكانر السوق
+  var MAX_ROWS = 10;         // أقصى صفوف في الجدول
+  var GROUP = 3;             // رموز في الطلب الواحد للـ /api/scan
+  var PARALLEL = 4;          // طلبات متوازية
+  var RETRY_MS = 1800;       // مهلة إعادة محاولة اللي لسه بيتحسب
+  var MAX_RETRIES = 2;
 
-  var PRICE_MIN = 1, PRICE_MAX = 20;
-  var K_FILTERS = 'scanner-filters-v7-1to20';
-  var K_PINNED = 'scanner-pinned-v5';
-  var K_UI = 'scanner-ui-v52';
+  var DEFAULTS = { priceMin: 1, priceMax: 20, volMin: 500000, chgMin: 3, scoreMin: 55 };
 
-  var lastScannedRows = [];
-  var prevStockSnapshot = {};
-  var prevPanelSyms = {};
-  var liveFeedLogs = [];
-  var pinnedSyms = [];
-  var AUTO_MS = 8000;
-
-  function getEl(id) {
-    if (typeof window.$ === 'function') {
-      try { var el = window.$(id); if (el) return el; } catch (e) {}
-    }
-    return document.getElementById(id);
-  }
-
-  var uiState = {
-    theme: 'royal',
-    voice: false,
-    maximized: null,
-    search: '',
-    highlightSym: null,
-    colsPerRow: 6
+  var S = {
+    filters: DEFAULTS,
+    rows: {},         // sym -> صف من /api/scan
+    info: {},         // sym -> { chg, vol } من سكانر السوق
+    totalCand: 0,     // عدد اللي عدّى فلتر السوق في المصدر
+    askedCand: 0,     // عدد اللي طلبناهم فعلاً
+    computedCount: 0, // عدد اللي رجعوا بحساب كامل في آخر مسح ناجح
+    pending: 0,
+    noData: 0,
+    busy: false,
+    again: false,
+    timer: null,
+    lastErr: '',
+    lastOk: 0,        // وقت آخر مسح ناجح (ms)
+    firstSnap: true,
+    seen: {},         // sym -> وقت آخر إشارة اتنبهنا عليها
+    flash: {}         // sym -> آخر لحظة نضيء فيها الصف
   };
 
-  function lsGet(k, def) { try { var v = localStorage.getItem(k); return v == null ? def : v; } catch (e) { return def; } }
-  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+  // ------------------------------- أدوات -------------------------------
+  function $(id) { return document.getElementById(id); }
 
-  try { pinnedSyms = JSON.parse(lsGet(K_PINNED, '[]')) || []; } catch (e) { pinnedSyms = []; }
-  try {
-    var savedUi = JSON.parse(lsGet(K_UI, 'null'));
-    if (savedUi) Object.assign(uiState, savedUi);
-  } catch (e) { }
-
-  function saveUiState() { lsSet(K_UI, JSON.stringify(uiState)); }
-
-  /* ---------------- 1. حقن التصميم ---------------- */
-  function injectUltraStyles() {
-    var old = document.getElementById('ultra-momo-styles');
-    if (old) old.remove();
-
-    var style = document.createElement('style');
-    style.id = 'ultra-momo-styles';
-    style.textContent = `
-      #scannerPanels { display: block !important; font-family: 'Inter', 'Segoe UI', Roboto, sans-serif; user-select: none; background: #060911 !important; border: 1px solid #1e293b; border-radius: 12px; padding: 10px; box-shadow: 0 25px 60px rgba(0,0,0,0.85); }
-      .momo-cmd-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%); padding: 7px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #334155; color: #ffffff; font-size: 11.5px; }
-      .momo-cmd-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-      .momo-btn { background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer; transition: all 0.15s ease; }
-      .momo-btn:hover { background: #334155; border-color: #94a3b8; color: #fff; }
-      .momo-btn.active { background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; border-color: #38bdf8; box-shadow: 0 0 12px rgba(56,189,248,0.45); }
-      .momo-search { background: #090d16; border: 1px solid #475569; color: #ffffff !important; padding: 4px 10px; border-radius: 5px; font-size: 11.5px; font-weight: 700; width: 130px; text-transform: uppercase; }
-      .momo-search::placeholder { color: #94a3b8; }
-      .momo-search:focus { outline: none; border-color: #38bdf8; width: 165px; box-shadow: 0 0 8px rgba(56,189,248,0.3); }
-      .momo-grid-wrap { display: grid; grid-template-columns: repeat(var(--momo-cols, 6), minmax(200px, 1fr)); gap: 6px; }
-      @media (max-width: 1650px) { .momo-grid-wrap { grid-template-columns: repeat(4, minmax(195px, 1fr)); } }
-      @media (max-width: 1150px) { .momo-grid-wrap { grid-template-columns: repeat(2, minmax(185px, 1fr)); } }
-      @media (max-width: 640px)  { .momo-grid-wrap { grid-template-columns: 1fr; } }
-      .sc-panel { display: flex; flex-direction: column; border: 1px solid rgba(255,255,255,0.14); border-top: 3px solid var(--pc, #38bdf8); border-radius: 6px; overflow: hidden; height: 245px; position: relative; box-shadow: 0 6px 18px rgba(0,0,0,0.55); }
-      .sc-panel.maximized { grid-column: 1 / -1 !important; height: 540px !important; z-index: 20; }
-      .sc-ph { display: flex; align-items: center; justify-content: space-between; background: linear-gradient(90deg, rgba(0,0,0,0.65), rgba(15,23,42,0.9)) !important; color: #ffffff !important; padding: 5px 7px; font-size: 11px; font-weight: 900; letter-spacing: 0.4px; border-bottom: 1px solid rgba(255,255,255,0.12); text-shadow: 0 1px 3px rgba(0,0,0,0.9); }
-      .sc-ph-left { display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; }
-      .sc-ph-num { background: var(--pc, #0ea5e9); color: #000000 !important; font-size: 9.5px; font-weight: 900; padding: 1px 5px; border-radius: 3px; text-shadow: none; }
-      .sc-ph-right { display: flex; align-items: center; gap: 5px; }
-      .sc-ph-cnt { background: rgba(255,255,255,0.18); color: #ffffff !important; font-size: 10px; font-weight: 800; padding: 0 6px; border-radius: 4px; }
-      .sc-ph-btn { background: transparent; border: none; color: #cbd5e1; cursor: pointer; font-size: 12px; padding: 0 3px; line-height: 1; }
-      .sc-ph-btn:hover { color: #ffffff; transform: scale(1.15); }
-      .sc-pb { flex: 1; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
-      .sc-pt { width: 100%; border-collapse: collapse; font-size: 11.5px; line-height: 1.3; }
-      .sc-pt thead th { position: sticky; top: 0; background: #090d16 !important; color: #cbd5e1 !important; font-size: 9.5px; font-weight: 800; text-transform: uppercase; padding: 4px 5px; text-align: right; border-bottom: 1px solid rgba(255,255,255,0.15); z-index: 2; letter-spacing: 0.3px; }
-      .sc-pt thead th:first-child { text-align: left; color: #38bdf8 !important; }
-      .sc-pt tbody tr { cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.07); transition: background 0.12s ease; }
-      .sc-pt tbody td { padding: 3.5px 5px !important; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; color: #ffffff !important; font-weight: 700 !important; text-shadow: 0 1px 2px rgba(0,0,0,0.85); background: transparent !important; }
-      .sc-pt tbody td.sy { text-align: left; font-weight: 900 !important; color: #ffffff !important; font-size: 12px; display: flex; align-items: center; gap: 3px; border-left: 3px solid var(--pc, #38bdf8); padding-left: 5px !important; }
-      .sc-pt tbody td.col-price { color: #ffffff !important; font-weight: 800 !important; }
-      .sc-pt tbody td.col-vol   { color: #f1f5f9 !important; }
-      .sc-pt tbody td.col-flt   { color: #fde047 !important; }
-      .sc-pt tbody td.col-rvol  { color: #7dd3fc !important; }
-      .sc-pt .up { color: #4ade80 !important; font-weight: 900 !important; background: rgba(22, 163, 74, 0.25); padding: 1px 4px; border-radius: 3px; border: 1px solid rgba(74, 222, 128, 0.35); }
-      .sc-pt .down { color: #fda4af !important; font-weight: 900 !important; background: rgba(225, 29, 72, 0.28); padding: 1px 4px; border-radius: 3px; border: 1px solid rgba(251, 113, 133, 0.35); }
-      .theme-royal .sc-panel { background: var(--rbg, linear-gradient(160deg, #0f172a 0%, #1e293b 100%)) !important; }
-      .theme-royal .sc-pt tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.045) !important; }
-      .theme-royal .sc-pt tbody tr:hover { background: rgba(255, 255, 255, 0.18) !important; }
-      .theme-oled .sc-panel { background: #070a12 !important; }
-      .theme-oled .sc-pt tbody tr:nth-child(even) { background: #0d1322 !important; }
-      .theme-oled .sc-pt tbody tr:hover { background: #1e293b !important; }
-      .sc-pt tbody tr.sym-highlighted { background: #facc15 !important; box-shadow: inset 0 0 0 2px #000; }
-      .sc-pt tbody tr.sym-highlighted td, .sc-pt tbody tr.sym-highlighted td span { color: #000000 !important; text-shadow: none !important; font-weight: 900 !important; }
-      #scannerPanels .sc-pt tbody tr.row-rising { background: linear-gradient(90deg, rgba(34,197,94,0.55), rgba(22,163,74,0.22)) !important; box-shadow: inset 4px 0 0 #22c55e; }
-      #scannerPanels .sc-pt tbody tr.row-rising td.sy { color: #86efac !important; }
-      #scannerPanels .sc-pt tbody tr.row-rising td.col-chg .up { background: #16a34a; color: #ffffff !important; border-color: #4ade80; }
-      #scannerRows tr.row-rising > td { background-color: rgba(22,163,74,0.30) !important; }
-      #scannerPanels .sc-pt tbody tr.row-falling { background: linear-gradient(90deg, rgba(239,68,68,0.55), rgba(185,28,28,0.22)) !important; box-shadow: inset 4px 0 0 #ef4444; }
-      #scannerPanels .sc-pt tbody tr.row-falling td.sy { color: #fca5a5 !important; }
-      #scannerRows tr.row-falling > td { background-color: rgba(220,38,38,0.28) !important; }
-      @keyframes momoFlash { 0% { background-color: #38bdf8; } 50% { background-color: rgba(56, 189, 248, 0.4); } 100% { background-color: transparent; } }
-      .sc-new { animation: momoFlash 1.5s ease-out; }
-      .halt-badge { background: #dc2626; color: #ffffff !important; font-size: 9px; padding: 1px 4px; border-radius: 3px; font-weight: 900; letter-spacing: 0.3px; animation: pulseHalt 1s infinite; }
-      @keyframes pulseHalt { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-      #momoHoverHud { position: fixed; z-index: 99999; pointer-events: none; background: rgba(10, 15, 28, 0.98); border: 1px solid #38bdf8; border-radius: 8px; padding: 10px 12px; color: #ffffff; font-family: system-ui, -apple-system, sans-serif; font-size: 12px; width: 285px; box-shadow: 0 18px 40px rgba(0,0,0,0.9); display: none; }
-      .hud-hdr { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 5px; margin-bottom: 6px; }
-      .hud-sym { font-size: 15px; font-weight: 900; color: #38bdf8; }
-      .hud-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 11.5px; margin-bottom: 6px; }
-      .hud-grid span { color: #94a3b8; }
-      .hud-grid b { color: #ffffff; float: right; }
-      .hud-targets { display: flex; justify-content: space-between; background: #0f172a; padding: 5px 8px; border-radius: 4px; font-size: 11px; font-weight: 800; border: 1px solid #1e293b; }
-    `;
-    document.head.appendChild(style);
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
   }
-  injectUltraStyles();
 
-  /* ---------------- 2. حفظ واسترجاع الفلاتر ---------------- */
-  var allFilterEls = [fPriceMin, fPriceMax, fVolumeMin, fVolumeMax, fFloatMin, fFloatMax, fCountry, fCapMin, fChangeMin, fRvolMin, fMarket, fLimit, fVerdict, fSort, fRows];
+  function num(v) {
+    if (v === null || v === undefined || v === '') return null;
+    var x = Number(v);
+    return isFinite(x) ? x : null;
+  }
 
-  function saveFilters() {
-    if (!fPriceMin) return;
-    lsSet(K_FILTERS, JSON.stringify({
-      priceMin: fPriceMin.value, priceMax: fPriceMax.value,
-      volumeMin: fVolumeMin ? fVolumeMin.value : '', volumeMax: fVolumeMax ? fVolumeMax.value : '',
-      floatMin: fFloatMin ? fFloatMin.value : '', floatMax: fFloatMax ? fFloatMax.value : '',
-      country: fCountry ? fCountry.value : 'all',
-      capMin: fCapMin ? fCapMin.value : '', changeMin: fChangeMin ? fChangeMin.value : '', rvolMin: fRvolMin ? fRvolMin.value : '',
-      market: fMarket ? fMarket.value : 'all', limit: fLimit ? fLimit.value : '50',
-      verdict: fVerdict ? fVerdict.value : '', sort: fSort ? fSort.value : 'momo', panelRows: fRows ? fRows.value : '8'
-    }));
+  function normSym(v) {
+    return String(v == null ? '' : v).trim().toUpperCase()
+      .replace(/^.*:/, '')                 // NASDAQ:CRE -> CRE
+      .replace(/[^A-Z0-9.\-]/g, '')
+      .slice(0, 10);
+  }
+
+  function fmt(n, dec) {
+    var x = num(n);
+    if (x === null) return '—';
+    var d = dec != null ? dec : (Math.abs(x) < 1 ? 4 : 2);
+    return x.toFixed(d);
+  }
+
+  function fmtBig(n) {
+    var x = num(n);
+    if (x === null) return '—';
+    if (Math.abs(x) >= 1e9) return (x / 1e9).toFixed(2) + 'B';
+    if (Math.abs(x) >= 1e6) return (x / 1e6).toFixed(1) + 'M';
+    if (Math.abs(x) >= 1e3) return (x / 1e3).toFixed(0) + 'K';
+    return String(Math.round(x));
+  }
+
+  // 08/12 16:48:30 — التاريخ والوقت بتوقيت جهاز المستخدم
+  function stamp(ms) {
+    if (!ms) return '—';
+    var d = new Date(ms);
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return p(d.getDate()) + '/' + p(d.getMonth() + 1) + ' '
+      + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  function wait(ms) {
+    return new Promise(function (ok) { setTimeout(ok, Math.max(0, ms)); });
+  }
+
+  function uniq(arr) {
+    var seen = {}, out = [];
+    (arr || []).forEach(function (x) { if (x && !seen[x]) { seen[x] = 1; out.push(x); } });
+    return out;
+  }
+
+  // عنوان worker الـ Scalp Pro — نفس منطق watchlist-pro و chart.js
+  function scalpBase() {
+    var inp = $('scalpApi');
+    var b = (inp && inp.value ? inp.value : '').trim().replace(/\/+$/, '');
+    if (!b) b = localStorage.getItem('mh_scalp_api') || SCALP_DEFAULT;
+    if (!/^https?:\/\//i.test(b)) b = 'https://' + b;
+    return b;
+  }
+
+  function readJSON(res) {
+    return res.text().then(function (txt) {
+      var j = null;
+      try { j = txt ? JSON.parse(txt) : null; } catch (e) { j = null; }
+      if (!res.ok) {
+        throw new Error((j && (j.error || j.message)) ? (j.error || j.message) : ('HTTP ' + res.status));
+      }
+      if (!j) throw new Error('الرد مش JSON — اتأكد إن المسار شغال على الـ worker');
+      return j;
+    });
+  }
+
+  // ------------------------------ الفلاتر ------------------------------
+  function mergeFilters(f) {
+    var out = {};
+    Object.keys(DEFAULTS).forEach(function (k) {
+      var v = f && f[k] !== undefined ? num(f[k]) : null;
+      out[k] = v === null ? DEFAULTS[k] : v;
+    });
+    return out;
   }
 
   function loadFilters() {
-    try {
-      var f = JSON.parse(lsGet(K_FILTERS, 'null'));
-      if (!f || !fPriceMin) return;
-      if (f.priceMin != null && fPriceMin) fPriceMin.value = f.priceMin;
-      if (f.priceMax != null && fPriceMax) fPriceMax.value = f.priceMax;
-      if (f.volumeMin != null && fVolumeMin) fVolumeMin.value = f.volumeMin;
-      if (f.volumeMax != null && fVolumeMax) fVolumeMax.value = f.volumeMax;
-      if (f.floatMin != null && fFloatMin) fFloatMin.value = f.floatMin;
-      if (f.floatMax != null && fFloatMax) fFloatMax.value = f.floatMax;
-      if (f.country != null && fCountry) fCountry.value = f.country;
-      if (f.capMin != null && fCapMin) fCapMin.value = f.capMin;
-      if (f.changeMin != null && fChangeMin) fChangeMin.value = f.changeMin;
-      if (f.rvolMin != null && fRvolMin) fRvolMin.value = f.rvolMin;
-      if (f.market != null && fMarket) fMarket.value = f.market;
-      if (f.limit != null && fLimit) fLimit.value = f.limit;
-      if (f.verdict != null && fVerdict) fVerdict.value = f.verdict;
-      if (f.sort != null && fSort) fSort.value = f.sort;
-      if (f.panelRows != null && fRows) fRows.value = f.panelRows;
-    } catch (e) { }
+    var f = null;
+    try { f = JSON.parse(localStorage.getItem(K_FILTERS) || 'null'); } catch (e) { f = null; }
+    S.filters = mergeFilters(f);
+    fillFilterInputs();
   }
-  loadFilters();
-  function normalizePriceInputs() {
-    if (fPriceMin) fPriceMin.value = Math.max(PRICE_MIN, Number(fPriceMin.value) || PRICE_MIN);
-    if (fPriceMax) fPriceMax.value = Math.min(PRICE_MAX, Number(fPriceMax.value) || PRICE_MAX);
-  }
-  normalizePriceInputs();
 
-  document.querySelectorAll('.preset-price').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      if (fPriceMin) fPriceMin.value = btn.getAttribute('data-min');
-      if (fPriceMax) fPriceMax.value = btn.getAttribute('data-max');
-      saveFilters();
-      doScan();
+  function fillFilterInputs() {
+    var map = {
+      gsPriceMin: 'priceMin', gsPriceMax: 'priceMax', gsVolMin: 'volMin',
+      gsChgMin: 'chgMin', gsScoreMin: 'scoreMin'
+    };
+    Object.keys(map).forEach(function (id) {
+      var el = $(id);
+      if (el) el.value = S.filters[map[id]];
     });
-  });
-
-  /* ---------------- 3. دوال مساعدة ---------------- */
-  function isNum(n) { return n !== null && n !== undefined && n !== '' && Number.isFinite(Number(n)); }
-  function num(v) { if (v === '' || v == null) return null; var n = Number(v); return Number.isFinite(n) ? n : null; }
-  function pad2(n) { return (n < 10 ? '0' : '') + n; }
-  function fmt(n, d) { if (!isNum(n)) return '—'; d = d == null ? 2 : d; return Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }); }
-  function fmtBig(n) { if (!isNum(n)) return '—'; n = Number(n); var a = Math.abs(n); if (a >= 1e12) return (n / 1e12).toFixed(2) + 'T'; if (a >= 1e9) return (n / 1e9).toFixed(2) + 'B'; if (a >= 1e6) return (n / 1e6).toFixed(1) + 'M'; if (a >= 1e3) return (n / 1e3).toFixed(1) + 'K'; return n.toFixed(0); }
-  function setStatus(msg, cls) { if (!statusEl) return; statusEl.textContent = msg; statusEl.className = 'fw-semibold ' + (cls || ''); }
-  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;'); }
-
-  /* ---------------- 4. محرك حساب التسارع ---------------- */
-  function enrichStockMetrics(s) {
-    var price = num(s.price) || 0; var vol = num(s.volume) || 0; var chg = num(s.changePct) || 0; var prev = prevStockSnapshot[s.symbol];
-    if (prev) { s._volDelta = Math.max(0, vol - prev.vol); s._priceDelta = price - prev.price; s._chgDelta = chg - prev.chg; }
-    else { s._volDelta = 0; s._priceDelta = 0; s._chgDelta = 0; }
-    s._realSpread = false;
-    if (s.bid && s.ask && s.ask > s.bid) { s._spread = s.ask - s.bid; s._realSpread = true; }
-    else { s._spread = price < 1 ? 0.005 : (vol > 2e6 ? 0.01 : (vol > 500000 ? 0.02 : 0.05)); }
-    var rvol = (num(s.avgVolume3M) || 0) > 0 ? vol / num(s.avgVolume3M) : (num(s.relVol10D) || 0);
-    s._isHaltCandidate = (Math.abs(chg) >= 35 && rvol >= 5) || (Math.abs(s._chgDelta) >= 4);
+    paintFilterSummary();
   }
 
-  /* ---------------- 5. محرك MOMO & Verdict ---------------- */
-  function offHigh(s) { var h = num(s.high), p = num(s.price); if (h && p && h > 0) return Math.max(0, (h - p) / h * 100); return null; }
-  function isHealthy(s) { var vw = num(s.vwapDiff); if (vw != null && vw < 0) return false; var oh = offHigh(s); if (oh != null && oh > 8) return false; var o = num(s.open), p = num(s.price); if (o && p && p < o) return false; return true; }
-
-  function computeMomo(s) {
-    var chg = num(s.changePct) || 0; var vol = num(s.volume) || 0; var price = num(s.price) || 0; var avg = num(s.avgVolume3M) || 0;
-    var rvol = avg > 0 ? vol / avg : (num(s.relVol10D) || 0); var floatS = num(s.floatShares) || 0; var w52 = num(s.week52Pos); var vwapD = num(s.vwapDiff); var oh = offHigh(s); var o = num(s.open);
-    var score = 40;
-    if (rvol >= 5) score += 22; else if (rvol >= 3) score += 16; else if (rvol >= 2) score += 10; else if (rvol >= 1.5) score += 4; else if (rvol < 1) score -= 15;
-    if (chg >= 5 && chg <= 18) score += 14; else if (chg > 18 && chg <= 35) score += 10; else if (chg > 35 && chg <= 55) score += 2; else if (chg > 55) score -= 10; else if (chg >= 2 && chg < 5) score += 4; else if (chg < 0) score -= 20;
-    var ffM = floatS / 1e6; if (ffM >= 5 && ffM <= 30) score += 8; else if (ffM > 30 && ffM <= 60) score += 3; else if (ffM > 120) score -= 10;
-    if (w52 != null) { if (w52 >= 85) score += 6; else if (w52 >= 65) score += 3; else if (w52 <= 15) score -= 6; }
-    if (vwapD != null) { if (vwapD > 2) score += 10; else if (vwapD > 0) score += 4; else if (vwapD < -2) score -= 25; else score -= 15; }
-    if (oh != null) { if (oh <= 3) score += 8; else if (oh <= 8) score += 0; else if (oh <= 15) score -= 10; else score -= 22; }
-    if (o && price && price < o) score -= 12;
-    if (s._volDelta > 25000) { if (s._priceDelta > 0) score += 5; else if (s._priceDelta < 0) score -= 8; }
-    if (vol > 0 && vol < 100000) score -= 15; if (price > 0 && price < 1) score -= 10;
-    return Math.max(0, Math.min(100, Math.round(score)));
+  function paintFilterSummary() {
+    var el = $('gsFilterSummary');
+    if (!el) return;
+    var f = S.filters;
+    el.textContent = '$' + f.priceMin + '–' + f.priceMax
+      + ' · فوليوم ' + fmtBig(f.volMin) + '+'
+      + ' · تغير ' + f.chgMin + '%+'
+      + ' · سكور ' + f.scoreMin + '+';
   }
 
-  function computeVerdict(s) {
-    if (s._v) return s._v;
-    var price = num(s.price) || 0; var chg = num(s.changePct) || 0; var vol = num(s.volume) || 0; var avg30 = num(s.avgVolume3M) || 0;
-    var rvol = avg30 > 0 ? vol / avg30 : (num(s.relVol10D) || 0); var momo = computeMomo(s); var floatS = num(s.floatShares) || 0;
-    var w52 = num(s.week52Pos); var vwapD = num(s.vwapDiff); var oh = offHigh(s); var healthy = isHealthy(s);
-    var type = 'wait'; var signals = []; var risks = [];
-
-    if (rvol >= 3) signals.push('🔥 RVOL ' + rvol.toFixed(1) + 'x'); else if (rvol >= 2) signals.push('📈 RVOL ' + rvol.toFixed(1) + 'x'); else if (rvol >= 1.5) signals.push('📊 RVOL نشط');
-    if (chg >= 5 && chg <= 20) signals.push('✅ صعود ' + chg.toFixed(1) + '%'); else if (chg > 20 && chg <= 40) signals.push('🚀 فوران ' + chg.toFixed(1) + '%');
-    if (floatS > 0 && floatS <= 30e6 && floatS >= 5e6) signals.push('💎 Float ' + (floatS / 1e6).toFixed(1) + 'M');
-    if (w52 != null && w52 >= 85) signals.push('🏔️ قمة 52W'); if (vwapD != null && vwapD > 0) signals.push('📍 فوق VWAP');
-    if (s._volDelta >= 50000 && s._priceDelta > 0) signals.push('⚡ شراء لحظي +' + fmtBig(s._volDelta));
-
-    if (price > 0 && price < 1) risks.push('🪙 سهم سنتات (<$1)'); if (floatS > 0 && floatS < 5e6) risks.push('🎯 Float ضيق جداً (فخ محتمل)');
-    if (chg > 45) risks.push('⚡ متضخم جداً'); if (chg < -5) risks.push('📉 هبوط حاد'); if (rvol > 20) risks.push('🎰 مضاربة عنيفة');
-    if (vol > 0 && vol < 100000) risks.push('💧 سيولة ضعيفة'); if (floatS > 120e6) risks.push('🐘 Float ثقيل'); if (vwapD != null && vwapD < 0) risks.push('⬇️ تحت VWAP');
-    if (oh != null && oh > 8) risks.push('📉 نازل ' + oh.toFixed(0) + '% من القمة'); if (s._volDelta >= 25000 && s._priceDelta < 0) risks.push('🩸 بيع بحجم');
-    var spPct = (s._realSpread && price > 0) ? s._spread / price * 100 : null; if (spPct != null && spPct > 3) risks.push('↔️ سبريد واسع ' + spPct.toFixed(1) + '%');
-
-    if (vol > 0 && vol < 80000) type = 'danger'; else if (chg > 55 || chg < -8) type = 'unstable'; else if (!healthy) type = momo >= 45 ? 'wait' : 'weak';
-    else if (momo >= 75 && rvol >= 2 && chg >= 5 && chg <= 40 && price >= 1 && vol >= 500000 && vwapD != null && (spPct == null || spPct <= 3) && (floatS === 0 || floatS <= 100e6)) type = 'enter';
-    else if (momo >= 62 && rvol >= 1.5 && price >= 1) type = 'watch'; else if (momo >= 45) type = 'wait'; else type = 'weak';
-
-    var tp1, tp2, sl;
-    if (price > 0) {
-      var risk; if (vwapD != null && vwapD > 0) { var vwapPrice = price / (1 + vwapD / 100); risk = price - vwapPrice * 0.995; } else { risk = price * 0.07; }
-      risk = Math.min(price * 0.10, Math.max(price * 0.03, risk)); sl = price - risk; tp1 = price + risk * 1.5; tp2 = price + risk * 3;
+  function readFilterInputs() {
+    function v(id) { return num($(id) ? $(id).value : null); }
+    S.filters = mergeFilters({
+      priceMin: v('gsPriceMin'), priceMax: v('gsPriceMax'),
+      volMin: v('gsVolMin'), chgMin: v('gsChgMin'), scoreMin: v('gsScoreMin')
+    });
+    // لو الحد الأدنى أكبر من الأقصى، نبدّلهم بدل ما الفلتر يفضى
+    if (S.filters.priceMin > S.filters.priceMax) {
+      var t = S.filters.priceMin;
+      S.filters.priceMin = S.filters.priceMax;
+      S.filters.priceMax = t;
     }
-    var labels = { enter: { txt: '🚀 ادخل فوراً', cls: 'enter' }, watch: { txt: '👀 مراقبة', cls: 'watch' }, wait: { txt: '⏸️ انتظر', cls: 'wait' }, weak: { txt: '💤 ضعيف', cls: 'weak' }, unstable: { txt: '⚡ غير مستقر', cls: 'unstable' }, danger: { txt: '🛑 خطر', cls: 'danger' } };
-    s._v = { type: type, label: labels[type].txt, cls: labels[type].cls, momo: momo, signals: signals, risks: risks, tp1: tp1, tp2: tp2, sl: sl, rvol: rvol };
-    return s._v;
+    try { localStorage.setItem(K_FILTERS, JSON.stringify(S.filters)); } catch (e) {}
+    fillFilterInputs();
+    return S.filters;
   }
 
-  /* ---------------- 6. تعريف اللوحات ---------------- */
-  function P(s) { return num(s.price) || 0; } function C(s) { return num(s.changePct) || 0; } function V(s) { return num(s.volume) || 0; } function F(s) { return num(s.floatShares) || 0; }
-  function R(s) { return computeVerdict(s).rvol; } function M(s) { return computeVerdict(s).momo; } function W(s) { var w = num(s.week52Pos); return w == null ? -1 : w; } function VW(s) { var w = num(s.vwapDiff); return w == null ? -999 : w; }
-
-  /* مومينتم صاعد: سعر 2-20، أخضر، فوق VWAP، سيولة نشطة، وتسارع فعلي */
-  function isRising(s) {
-    var p = P(s);
-    if (p < PRICE_MIN || p > PRICE_MAX) return false;
-    if (C(s) <= 0) return false;
-    if (!isHealthy(s)) return false;
-    var vw = num(s.vwapDiff);
-    if (vw == null || vw <= 0) return false;
-    if (R(s) < 1.5) return false;
-    if (M(s) < 60) return false;
-    var accelerating = (s._priceDelta > 0) || (s._chg3m != null && s._chg3m > 0);
-    return accelerating;
+  // فلتر TradingView — نفس أسماء الحقول اللي في سكانر MOMO
+  function buildFilters(f) {
+    var out = [];
+    var pMin = num(f.priceMin), pMax = num(f.priceMax);
+    if (pMin !== null && pMax !== null) {
+      out.push({ left: 'close', operation: 'in_range', right: [pMin, pMax] });
+    } else if (pMin !== null) {
+      out.push({ left: 'close', operation: 'greater', right: pMin });
+    } else if (pMax !== null) {
+      out.push({ left: 'close', operation: 'less', right: pMax });
+    }
+    var vMin = num(f.volMin);
+    if (vMin !== null && vMin > 0) out.push({ left: 'volume', operation: 'greater', right: vMin });
+    var cMin = num(f.chgMin);
+    if (cMin !== null) out.push({ left: 'change', operation: 'greater', right: cMin });
+    out.push({ left: 'type', operation: 'equal', right: 'stock' });
+    return out;
   }
 
-  /* ===== حالة الاتجاه: bull (أخضر) / bear (أحمر) ===== */
-  function inRange(s) { var p = P(s); return p >= PRICE_MIN && p <= PRICE_MAX; }
-
-  /* بريك أوت: اختراق قمة الجلسة بفوليوم، أو سعر لاصق في القمة مع تسارع */
-  function isBreakout(s) {
-    if (!inRange(s)) return false;
-    if (evtActive(s, 'brk')) return true;
-    var oh = offHigh(s);
-    return oh != null && oh <= 0.5 && C(s) >= 3 && R(s) >= 2 && s._vol3m >= 30000 && s._priceDelta > 0;
+  // --------------------------- 1) سكانر السوق ---------------------------
+  function marketCandidates(f) {
+    var body = {
+      filters: buildFilters(f),
+      sort: { sortBy: 'change', sortOrder: 'desc' },
+      range: [0, MAX_CANDIDATES]
+    };
+    return fetch(SCREENER_BASE + '/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify(body)
+    })
+      .then(readJSON)
+      .then(function (j) {
+        if (j && j.ok === false) throw new Error(j.error || 'سكانر السوق رفض الطلب');
+        var arr = (j && (j.data || j.rows)) || [];
+        var seen = {}, list = [];
+        arr.forEach(function (r) {
+          if (!r) return;
+          var sym = normSym(r.symbol || r.name || r.ticker);
+          if (!sym || seen[sym]) return;
+          var p = num(r.price);
+          if (p === null || p <= 0) return;
+          seen[sym] = 1;
+          list.push({ symbol: sym, price: p, chg: num(r.changePct), vol: num(r.volume) });
+        });
+        return { list: list.slice(0, MAX_CANDIDATES), total: num(j && j.totalAvailable) || list.length };
+      });
   }
 
-  /* عكسه: فلاش بيع، كسر VWAP مع هبوط، أو نزول من القمة مع ضعف */
-  function isFalling(s) {
-    if (!inRange(s)) return false;
-    if (evtActive(s, 'flush')) return true;
-    var vw = num(s.vwapDiff), o = num(s.open), p = P(s), oh = offHigh(s);
-    var down = (s._chg3m != null && s._chg3m < 0) || s._priceDelta < 0;
-    if (vw != null && vw < 0 && down) return true;
-    if (C(s) < 0 && (down || (o && p < o))) return true;
-    if (oh != null && oh > 8 && down) return true;
-    return false;
+  // --------------------- 2) حساب Scalp Pro للمرشحين ---------------------
+  function chunksOf(syms, size) {
+    var out = [];
+    for (var i = 0; i < syms.length; i += size) out.push(syms.slice(i, i + size));
+    return out;
   }
 
-  function trendState(s) {
-    if (isBreakout(s) || isRising(s)) return 'bull';
-    if (isFalling(s)) return 'bear';
+  function scalpScan(syms) {
+    var rows = {}, noData = [], pending = [], errs = [], retryWait = RETRY_MS;
+
+    function one(group) {
+      var url = scalpBase() + '/api/scan?symbols=' + encodeURIComponent(group.join(','));
+      return fetch(url, { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store' })
+        .then(readJSON)
+        .then(function (j) {
+          if (j && j.error) throw new Error(j.error);
+          (j.rows || []).forEach(function (r) { if (r && r.sym) rows[normSym(r.sym)] = r; });
+          (j.failed || []).forEach(function (f) { if (f && f.sym) noData.push(normSym(f.sym)); });
+          (j.pending || []).forEach(function (s) { if (s) pending.push(normSym(s)); });
+          var ra = num(j.retryAfterMs);
+          if (ra !== null && ra > 0) retryWait = Math.max(1200, Math.min(2200, ra / 8));
+        })
+        .catch(function (e) {
+          errs.push((e && e.message) ? e.message : String(e));
+        });
+    }
+
+    // موجة: PARALLEL شغالين، كل واحد بياخد المجموعة اللي بعده
+    function wave(groups) {
+      var i = 0, workers = [];
+      function next() {
+        if (i >= groups.length) return Promise.resolve();
+        var g = groups[i++];
+        return one(g).then(next);
+      }
+      for (var w = 0; w < Math.min(PARALLEL, groups.length); w++) workers.push(next());
+      return Promise.all(workers);
+    }
+
+    var tries = 0;
+    function again() {
+      var rest = uniq(pending);
+      pending = [];
+      if (!rest.length || tries >= MAX_RETRIES) return Promise.resolve();
+      tries++;
+      return wait(retryWait).then(function () {
+        return wave(chunksOf(rest, GROUP));
+      }).then(again);
+    }
+
+    return wave(chunksOf(syms, GROUP))
+      .then(again)
+      .then(function () {
+        if (!Object.keys(rows).length && errs.length) throw new Error(errs[0]);
+        var nod = uniq(noData).filter(function (s) { return !rows[s]; });
+        return { rows: rows, noData: nod, pending: uniq(pending), errs: errs };
+      });
+  }
+
+  // ------------------------------ الدورة ------------------------------
+  function scan(force) {
+    if (S.busy) { S.again = true; return; }
+    if (document.hidden && !force) return;
+
+    var f = readFilterInputs();
+    S.busy = true;
+    S.lastErr = '';
+    paint();
+
+    marketCandidates(f)
+      .then(function (res) {
+        S.totalCand = res.total;
+        S.askedCand = res.list.length;
+        S.info = {};
+        res.list.forEach(function (c) { S.info[c.symbol] = { chg: c.chg, vol: c.vol }; });
+        if (!res.list.length) {
+          S.rows = {}; S.pending = 0; S.noData = 0; S.computedCount = 0;
+          S.lastOk = Date.now();
+          return null;
+        }
+        return scalpScan(res.list.map(function (c) { return c.symbol; })).then(function (out) {
+          S.rows = out.rows;
+          S.computedCount = Object.keys(out.rows).length;
+          S.pending = out.pending.length;
+          S.noData = out.noData.length;
+          if (out.errs && out.errs.length && !S.computedCount) throw new Error(out.errs[0]);
+          S.lastOk = Date.now();
+        });
+      })
+      .catch(function (e) {
+        // الفشل مابيمسحش نتيجة قديمة ناجحة — بس بيتعلّم إنها قديمة
+        S.lastErr = (e && e.message) ? e.message : String(e);
+      })
+      .then(function () {
+        S.busy = false;
+        detectNewSignals();
+        if (!S.lastErr && S.computedCount > 0) saveLast();
+        render();
+        schedule(POLL_MS);
+        if (S.again) { S.again = false; scan(true); }
+      });
+  }
+
+  function schedule(ms) {
+    if (S.timer) clearTimeout(S.timer);
+    S.timer = setTimeout(function () {
+      S.timer = null;
+      if (document.hidden) { schedule(POLL_MS); return; }
+      scan(false);
+    }, Math.max(15000, ms || POLL_MS));
+  }
+
+  // --------------------------- إشارات جديدة ---------------------------
+  function detectNewSignals() {
+    var fresh = [];
+    Object.keys(S.rows).forEach(function (sym) {
+      var r = S.rows[sym];
+      if (r && r.signalNow) {
+        if (S.seen[sym] !== r.t) {
+          S.seen[sym] = r.t;
+          if (!S.firstSnap) fresh.push(sym);
+        }
+      } else if (S.seen[sym] !== undefined) {
+        delete S.seen[sym];
+      }
+    });
+    if (S.firstSnap) S.firstSnap = false;
+    if (fresh.length) {
+      var until = Date.now() + 90000;
+      fresh.forEach(function (s) { S.flash[s] = until; });
+    }
+  }
+
+  // ------------------------------ الاختيار ------------------------------
+  function rank(r, f) {
+    if (!r) return 9;
+    if (r.signalNow) return 0;
+    if (num(r.dir) > 0) return 1;
+    var sc = num(r.score);
+    if (sc !== null && sc >= f.scoreMin) return 2;
+    return 9;
+  }
+
+  function passes(r, f) {
+    if (!r || !r.sym) return false;
+    var p = num(r.price);
+    if (p !== null) {
+      if (f.priceMin !== null && p < f.priceMin) return false;
+      if (f.priceMax !== null && p > f.priceMax) return false;
+    }
+    if (r.signalNow) return true;
+    if (num(r.dir) > 0) return true;
+    var sc = num(r.score);
+    return sc !== null && sc >= f.scoreMin;
+  }
+
+  function ordered(rows, info, f, max) {
+    var out = [];
+    (rows || []).forEach(function (r) {
+      if (r && r.sym && passes(r, f)) out.push(r);
+    });
+    out.sort(function (a, b) {
+      var d = rank(a, f) - rank(b, f);
+      if (d) return d;
+      var sa = num(a.score), sb = num(b.score);
+      d = (sb === null ? -1 : sb) - (sa === null ? -1 : sa);
+      if (d) return d;
+      var ia = (info && info[a.sym]) || {}, ib = (info && info[b.sym]) || {};
+      return (num(ib.chg) || 0) - (num(ia.chg) || 0);
+    });
+    return out.slice(0, max || MAX_ROWS);
+  }
+
+  // ------------------------------ الحالة ------------------------------
+  // الفرق بين "مسح ناجح ومفيش حاجة" و"مش قادر أسكان" و"بيانات قديمة"
+  function computeState(shown) {
+    var haveRows = Object.keys(S.rows).length > 0;
+    if (S.lastErr) return 'error';
+    if (!S.lastOk) return 'never';
+    if (Date.now() - S.lastOk > STALE_MS) return 'stale';
+    if (!S.askedCand) return 'no-candidates';
+    if (!S.computedCount) return S.pending ? 'partial' : 'nodata';
+    if (!shown.length) return 'empty-ok';
+    if (S.pending) return 'partial';
+    return 'ok';
+  }
+
+  var STATE_UI = {
+    'ok': { badge: 'محدّث', cls: 'bg-success', tone: 'success' },
+    'empty-ok': { badge: 'مسح ناجح · مفيش عدّى', cls: 'bg-success-subtle text-success border border-success-subtle', tone: 'success' },
+    'error': { badge: 'مش قادر أسكان', cls: 'bg-danger', tone: 'danger' },
+    'stale': { badge: 'بيانات قديمة', cls: 'bg-warning text-dark', tone: 'warning' },
+    'nodata': { badge: 'نقص بيانات من المصدر', cls: 'bg-warning text-dark', tone: 'warning' },
+    'partial': { badge: 'مسح ناقص', cls: 'bg-warning text-dark', tone: 'warning' },
+    'no-candidates': { badge: 'مفيش مرشحين', cls: 'bg-secondary', tone: 'secondary' },
+    'never': { badge: 'بيتمسح…', cls: 'bg-secondary', tone: 'secondary' }
+  };
+
+  function noticeText(state, shown) {
+    var f = S.filters;
+    var okAt = stamp(S.lastOk);
+    var counts = S.computedCount + ' من ' + S.askedCand + ' مرشح';
+    if (state === 'empty-ok') {
+      return 'مسح ناجح الساعة ' + okAt + ' · اتحسب ' + counts
+        + (S.noData ? ' (' + S.noData + ' رجعوا بدون بيانات كفاية)' : '')
+        + ' — مفيش ولا واحد عدّى شروط العرض (إشارة، أو صفقة مفتوحة، أو سكور ' + f.scoreMin + '+).';
+    }
+    if (state === 'error') {
+      var old = Object.keys(S.rows).length
+        ? ' الجدول اللي تحت من آخر مسح ناجح (' + okAt + ')، مش من دلوقتي.'
+        : '';
+      return 'مش قادر أسكان دلوقتي: ' + S.lastErr + ' · آخر مسح ناجح: ' + okAt + '.' + old;
+    }
+    if (state === 'stale') {
+      var mins = Math.max(1, Math.round((Date.now() - S.lastOk) / 60000));
+      return 'بيانات قديمة: آخر مسح ناجح ' + okAt + ' (من ' + mins + ' دقايق). الجدول مش محدّث.';
+    }
+    if (state === 'nodata') {
+      return 'المصدر رجّع "مفيش بيانات كفاية" لكل ' + S.askedCand
+        + ' مرشح — ده نقص شموع من المصدر، مش معناها إن مفيش إشارات. جرّب "سكان الآن" تاني.';
+    }
+    if (state === 'partial') {
+      return 'المسح لسه ناقص: ' + S.pending + ' مرشح ما اتحسبوش لسه على الـ worker — الجدول ممكن ينقصه أسهم، وهيتكمّل في الدورة الجاية.';
+    }
+    if (state === 'no-candidates') {
+      return 'سكانر السوق رجّع صفر مرشحين بالفلاتر دي — وسّع السعر أو قلّل الفوليوم/التغير.';
+    }
+    if (state === 'never') {
+      return 'لسه مفيش مسح ناجح — بيتمسح السوق دلوقتي…';
+    }
     return '';
   }
 
-  var PANELS = [
-    { num: 13, id: 'under20', title: 'UNDER 20 MOVING UP FAST', color: '#38bdf8', rbg: 'linear-gradient(160deg, #082f49 0%, #0369a1 100%)', cols: ['price', 'vol', 'flt', 'chg'], test: function (s) { return P(s) > 0 && P(s) <= 20 && C(s) >= 4 && R(s) >= 1.5; }, sort: function (a, b) { return (C(b) * R(b)) - (C(a) * R(a)); } },
-    { num: 16, id: 'bounces', title: 'CATCH BOUNCES', color: '#a3e635', rbg: 'linear-gradient(160deg, #1a2e05 0%, #3f6212 100%)', cols: ['price', 'vol', 'flt', 'vwap'], test: function (s) { return VW(s) > 0 && C(s) > -4 && C(s) < 6 && R(s) >= 1.2; }, sort: function (a, b) { return VW(b) - VW(a); } },
-    { num: 9, id: 'sweetspot', title: 'SWEET SPOT', color: '#facc15', rbg: 'linear-gradient(160deg, #422006 0%, #854d0e 100%)', cols: ['price', 'vol', 'sprd', 'rvol'], test: function (s) { return P(s) >= 1 && P(s) <= 15 && C(s) >= 3 && R(s) >= 1.5 && (F(s) === 0 || F(s) <= 50e6); }, sort: function (a, b) { return M(b) - M(a); } },
-    { num: 3, id: 'gappers', title: 'GAPPERS', color: '#34d399', rbg: 'linear-gradient(160deg, #022c22 0%, #047857 100%)', cols: ['price', 'vol', 'flt', 'chg'], test: function (s) { return C(s) >= 4; }, sort: function (a, b) { return C(b) - C(a); } },
-    { num: 8, id: 'pop', title: 'POP', color: '#4ade80', rbg: 'linear-gradient(160deg, #052e16 0%, #15803d 100%)', cols: ['price', 'flt', 'vol', 'up'], test: function (s) { return C(s) >= 7 && R(s) >= 2.5; }, sort: function (a, b) { return (b._priceDelta || C(b)) - (a._priceDelta || C(a)); } },
-    { num: 19, id: 'momo1', title: 'MOMO 1', color: '#fbbf24', rbg: 'linear-gradient(160deg, #451a03 0%, #92400e 100%)', cols: ['price', 'vol', 'flt', 'rvol'], test: function (s) { return M(s) >= 68 && C(s) >= 3; }, sort: function (a, b) { return R(b) - R(a); } },
-    { num: 17, id: 'momo2', title: 'MOMO 2', color: '#22c55e', rbg: 'linear-gradient(160deg, #064e3b 0%, #115e59 100%)', cols: ['price', 'vol', 'flt', 'rvol'], test: function (s) { return M(s) >= 74 && R(s) >= 2 && (F(s) === 0 || F(s) <= 30e6); }, sort: function (a, b) { return M(b) - M(a); } },
-    { num: 1, id: 'topmovers', title: 'TOP MOVERS (1 MIN)', color: '#fb923c', rbg: 'linear-gradient(160deg, #431407 0%, #9a3412 100%)', cols: ['price', 'chg', 'vol', 'vchg'], test: function (s) { return V(s) > 100000 && Math.abs(C(s)) >= 3; }, sort: function (a, b) { return (b._volDelta || V(b)) - (a._volDelta || V(a)); } },
-    { num: 14, id: 'trending', title: 'TRENDING', color: '#c084fc', rbg: 'linear-gradient(160deg, #2e1065 0%, #581c87 100%)', cols: ['price', 'vol', 'rvol', 'chg'], test: function (s) { return V(s) >= 500000 && C(s) > 0; }, sort: function (a, b) { return V(b) - V(a); } },
-    { num: 5, id: 'penny', title: 'PENNY GAPPERS', color: '#2dd4bf', rbg: 'linear-gradient(160deg, #042f2e 0%, #0f766e 100%)', cols: ['price', 'vol', 'flt', 'chg'], test: function (s) { return P(s) > 0 && P(s) <= 1.5 && C(s) >= 4; }, sort: function (a, b) { return C(b) - C(a); } },
-    { num: 6, id: 'impgappers', title: 'IMPORTANT GAPPERS', color: '#10b981', rbg: 'linear-gradient(160deg, #064e3b 0%, #065f46 100%)', cols: ['price', 'vol', 'flt', 'chg'], test: function (s) { return C(s) >= 10 && V(s) >= 500000 && R(s) >= 2; }, sort: function (a, b) { return C(b) - C(a); } },
-    { num: 11, id: 'momo3', title: 'MOMO 3', color: '#06b6d4', rbg: 'linear-gradient(160deg, #083344 0%, #155e75 100%)', cols: ['price', 'vol', 'flt', 'rvol'], test: function (s) { return VW(s) >= 1 && R(s) >= 2.5 && C(s) >= 2; }, sort: function (a, b) { return R(b) - R(a); } },
-    { num: 2, id: 'momo4', title: 'MOMO 4', color: '#60a5fa', rbg: 'linear-gradient(160deg, #172554 0%, #1e40af 100%)', cols: ['price', 'vol', 'vchg', 'up'], test: function (s) { return C(s) > 0 && (s._volDelta > 0 || R(s) >= 2); }, sort: function (a, b) { return (b._volDelta || R(b)) - (a._volDelta || R(a)); } },
-    { num: 7, id: 'mainmomo', title: 'MAIN MOMO', color: '#22d3ee', rbg: 'linear-gradient(160deg, #0f172a 0%, #0e7490 100%)', cols: ['price', 'vol', 'flt', 'momo'], test: function (s) { var t = computeVerdict(s).type; return t === 'enter' || t === 'watch'; }, sort: function (a, b) { return M(b) - M(a); } },
-    { num: 18, id: 'postgappers', title: 'POST GAPPERS', color: '#84cc16', rbg: 'linear-gradient(160deg, #14532d 0%, #166534 100%)', cols: ['price', 'vol', 'chg', 'w52'], test: function (s) { return C(s) >= 5 && W(s) >= 75; }, sort: function (a, b) { return W(b) - W(a); } },
-    { num: 4, id: 'losers', title: 'LOSERS', color: '#fb7185', rbg: 'linear-gradient(160deg, #4c0519 0%, #881337 100%)', cols: ['price', 'vol', 'rvol', 'chg'], test: function (s) { return C(s) <= -3; }, sort: function (a, b) { return C(a) - C(b); } },
-    { num: 15, id: 'largecaps', title: 'MOMO LARGE CAPS HIGH', color: '#818cf8', rbg: 'linear-gradient(160deg, #1e1b4b 0%, #312e81 100%)', cols: ['price', 'vol', 'flt', 'mc'], test: function (s) { return (num(s.marketCap) || 0) >= 5e9; }, sort: function (a, b) { return (num(b.marketCap) || 0) - (num(a.marketCap) || 0); } },
-    { num: 12, id: 'newhighs', title: 'NEW DAILY HIGHS', color: '#34d399', rbg: 'linear-gradient(160deg, #022c22 0%, #0d9488 100%)', cols: ['price', 'vol', 'flt', 'w52'], test: function (s) { return W(s) >= 90 && C(s) > 0; }, sort: function (a, b) { return W(b) - W(a) || C(b) - C(a); } },
-    { num: 10, id: 'halt', title: 'HALT / EXTREME VOL', color: '#f43f5e', rbg: 'linear-gradient(160deg, #450a0a 0%, #7f1d1d 100%)', cols: ['price', 'chg', 'rvol', 'desc'], test: function (s) { return s._isHaltCandidate || Math.abs(C(s)) >= 25 || R(s) >= 8; }, sort: function (a, b) { return Math.abs(C(b)) - Math.abs(C(a)); } }
-  ];
-
-  var COLS = {
-    price: { h: 'PRICE', cls: 'col-price', f: function (s) { var p = num(s.price); return isNum(p) ? fmt(p, p < 1 ? 4 : 2) : '—'; } },
-    chg:   { h: 'GAP%',  cls: 'col-chg',   f: function (s) { var c = num(s.changePct); return isNum(c) ? '<span class="' + (c >= 0 ? 'up' : 'down') + '">' + (c >= 0 ? '+' : '') + fmt(c, 0) + '%</span>' : '—'; } },
-    vol:   { h: 'VOLUME',cls: 'col-vol',   f: function (s) { return fmtBig(s.volume); } },
-    flt:   { h: 'FLOAT', cls: 'col-flt',   f: function (s) { return isNum(s.floatShares) && s.floatShares > 0 ? fmtBig(s.floatShares) : '—'; } },
-    rvol:  { h: 'RVOL',  cls: 'col-rvol',  f: function (s) { var r = R(s); return r > 0 ? fmt(r, 2) : '—'; } },
-    mc:    { h: 'M.CAP', cls: 'col-vol',   f: function (s) { return fmtBig(s.marketCap); } },
-    w52:   { h: '52W%',  cls: 'col-rvol',  f: function (s) { return isNum(s.week52Pos) ? fmt(s.week52Pos, 0) + '%' : '—'; } },
-    momo:  { h: 'MOMO',  cls: 'col-flt',   f: function (s) { return '<b>' + M(s) + '</b>'; } },
-    vwap:  { h: 'VWAP%', cls: 'col-chg',   f: function (s) { var v = num(s.vwapDiff); return isNum(v) ? '<span class="' + (v >= 0 ? 'up' : 'down') + '">' + (v >= 0 ? '+' : '') + fmt(v, 1) + '%</span>' : '—'; } },
-    sprd:  { h: 'SPREAD',cls: 'col-vol',   f: function (s) { var sp = s._spread || 0.01; var txt = sp >= 1 ? sp.toFixed(2) : '.' + String(Math.round(sp * 100)).padStart(2, '0'); return s._realSpread ? txt : '<span style="opacity:.45">~' + txt + '</span>'; } },
-    vchg:  { h: 'VOL Δ', cls: 'col-rvol',  f: function (s) { return s._volDelta > 0 ? '+' + fmtBig(s._volDelta) : fmtBig(V(s) * 0.05); } },
-    up:    { h: 'UP',    cls: 'col-chg',   f: function (s) { var d = s._priceDelta || (P(s) * (C(s) / 100) * 0.05); return '<span class="' + (d >= 0 ? 'up' : 'down') + '">' + (d >= 0 ? '+' : '') + fmt(d, 2) + '</span>'; }},
-    desc:  { h: 'DESC.', cls: 'col-vol',   f: function (s) { if (Math.abs(C(s)) >= 35) return '<span class="halt-badge">VOLATILE</span>'; if (R(s) >= 10) return '<span class="halt-badge" style="background:#d97706">SURGE</span>'; return 'Events'; }}
-  };
-
-  var HIST_MS = 15 * 60 * 1000; var WIN_MS = 3 * 60 * 1000; var EVT_MS = 5 * 60 * 1000; var MIN_AGE = 60 * 1000;
-  var hist = {}; var sessHigh = {}; var evts = {};
-
-  function enrichHistory(s) {
-    var sym = s.symbol; var now = Date.now(); var p = num(s.price) || 0; var v = num(s.volume) || 0; var w = num(s.vwapDiff);
-    var h = hist[sym] || (hist[sym] = []); var e = evts[sym] || (evts[sym] = {}); var last = h.length ? h[h.length - 1] : null; var prevHigh = sessHigh[sym];
-    var ref = null; for (var i = 0; i < h.length; i++) { if (now - h[i].t <= WIN_MS) { ref = h[i]; break; } }
-    s._chg3m = null; s._vol3m = 0;
-    if (ref && ref.p > 0 && now - ref.t >= MIN_AGE) { s._chg3m = (p - ref.p) / ref.p * 100; s._vol3m = Math.max(0, v - ref.v); }
-    var established = h.length >= 6; function fresh(k) { return !e[k] || now - e[k] > EVT_MS; }
-    if (established && prevHigh && p > prevHigh && s._vol3m >= 30000 && fresh('brk')) e.brk = now;
-    if (established && s._chg3m != null && s._chg3m <= -3 && s._vol3m >= 50000 && fresh('flush')) e.flush = now;
-    if (last && last.w != null && w != null && last.w <= 0 && w > 0 && fresh('vwapx')) e.vwapx = now;
-    sessHigh[sym] = Math.max(prevHigh || 0, p, num(s.high) || 0);
-    h.push({ t: now, p: p, v: v, w: w }); while (h.length && h[0].t < now - HIST_MS) h.shift();
+  // ------------------------------ العرض ------------------------------
+  function sigCell(r) {
+    if (!r) return '<span class="text-body-secondary">…</span>';
+    if (r.signalNow) return '<span class="badge bg-warning text-dark fw-bold">شراء الآن</span>';
+    if (num(r.dir) > 0) return '<span class="badge bg-success-subtle text-success border border-success-subtle">LONG' + (r.tp1Hit ? ' · TP1' : '') + '</span>';
+    if (r.spike) return '<span class="badge bg-warning-subtle text-warning border border-warning-subtle">SPIKE</span>';
+    return '<span class="text-body-secondary">—</span>';
   }
 
-  function evtActive(s, k) { var e = evts[s.symbol]; return !!(e && e[k] && Date.now() - e[k] < EVT_MS); }
-  function evtTime(s, k) { var e = evts[s.symbol]; return (e && e[k]) || 0; }
-  function lastEvtTime(s) { var e = evts[s.symbol] || {}; return Math.max(e.brk || 0, e.flush || 0, e.vwapx || 0); }
+  function paint() {
+    var body = $('gsScanBody');
+    if (!body) return;
 
-  COLS.chg3 = { h: '3M%', cls: 'col-chg', f: function (s) { var c = s._chg3m; return c == null ? '—' : '<span class="' + (c >= 0 ? 'up' : 'down') + '">' + (c >= 0 ? '+' : '') + fmt(c, 1) + '%</span>'; }};
-  COLS.vol3 = { h: 'VOL 3M', cls: 'col-rvol', f: function (s) { return s._vol3m > 0 ? fmtBig(s._vol3m) : '—'; }};
-  COLS.ago = { h: 'AGO', cls: 'col-flt', f: function (s) { var t = lastEvtTime(s); if (!t) return '—'; var sec = Math.floor((Date.now() - t) / 1000); return Math.floor(sec / 60) + 'm' + pad2(sec % 60); }};
+    var f = S.filters;
+    var list = ordered(Object.keys(S.rows).map(function (k) { return S.rows[k]; }), S.info, f, MAX_ROWS);
+    var state = computeState(list);
+    var ui = STATE_UI[state] || STATE_UI.never;
 
-  var EVENT_PANELS = [
-    { num: 20, id: 'breakhigh', title: 'BREAKING HIGH WITH VOLUME', color: '#a3e635', rbg: 'linear-gradient(160deg, #1a2e05 0%, #3f6212 100%)', cols: ['price', 'ago', 'vol3', 'sprd'], test: function (s) { return evtActive(s, 'brk') && P(s) >= 1; }, sort: function (a, b) { return evtTime(b, 'brk') - evtTime(a, 'brk'); } },
-    { num: 21, id: 'possentry', title: 'POSSIBLE ENTRY', color: '#fdba74', rbg: 'linear-gradient(160deg, #431407 0%, #9a3412 100%)', cols: ['price', 'ago', 'rvol', 'sprd'], test: function (s) { return evtActive(s, 'brk') && isHealthy(s) && P(s) >= 1 && R(s) >= 1.5 && C(s) >= 3 && (s._spread || 0) <= Math.max(0.05, P(s) * 0.01); }, sort: function (a, b) { return evtTime(b, 'brk') - evtTime(a, 'brk'); } },
-    { num: 22, id: 'vwapcross', title: 'VWAP CROSS UP', color: '#22d3ee', rbg: 'linear-gradient(160deg, #083344 0%, #155e75 100%)', cols: ['price', 'ago', 'vwap', 'vol'], test: function (s) { return evtActive(s, 'vwapx') && P(s) >= 1; }, sort: function (a, b) { return evtTime(b, 'vwapx') - evtTime(a, 'vwapx'); } },
-    { num: 23, id: 'flush', title: 'FLUSH (تحذير)', color: '#fb7185', rbg: 'linear-gradient(160deg, #4c0519 0%, #881337 100%)', cols: ['price', 'ago', 'chg3', 'vol3'], test: function (s) { return evtActive(s, 'flush'); }, sort: function (a, b) { return evtTime(b, 'flush') - evtTime(a, 'flush'); } },
-    { num: 1, id: 'topmovers', title: 'TOP MOVERS (3 MIN)', color: '#fb923c', rbg: 'linear-gradient(160deg, #431407 0%, #9a3412 100%)', cols: ['price', 'chg3', 'vol', 'vol3'], test: function (s) { return s._chg3m != null && Math.abs(s._chg3m) >= 2 && s._vol3m >= 20000 && V(s) >= 250000; }, sort: function (a, b) { return Math.abs(b._chg3m) - Math.abs(a._chg3m); } }
-  ];
+    var badge = $('gsCountBadge');
+    if (badge) badge.textContent = list.length + ' سهم';
 
-  var RISING_PANEL = {
-    num: 0, id: 'rising', title: '🟢 BREAKOUT / RISING  $1–$20', color: '#22c55e',
-    rbg: 'linear-gradient(160deg, #052e16 0%, #166534 100%)',
-    cols: ['price', 'vol', 'flt', 'chg'],
-    test: function (s) { return trendState(s) === 'bull'; },
-    sort: function (a, b) { return M(b) - M(a) || R(b) - R(a); }
-  };
-  var FALLING_PANEL = {
-    num: 24, id: 'falling', title: '🔴 BREAKDOWN / FALLING  $1–$20', color: '#ef4444',
-    rbg: 'linear-gradient(160deg, #450a0a 0%, #991b1b 100%)',
-    cols: ['price', 'vol', 'flt', 'chg'],
-    test: function (s) { return trendState(s) === 'bear'; },
-    sort: function (a, b) { return C(a) - C(b); }
-  };
-  PANELS = [RISING_PANEL, FALLING_PANEL].concat(EVENT_PANELS, PANELS.filter(function (p) { return p.id !== 'topmovers' && p.id !== 'largecaps'; }));
+    var stateBadge = $('gsStateBadge');
+    if (stateBadge) {
+      stateBadge.className = 'badge ' + ui.cls;
+      stateBadge.textContent = ui.badge;
+    }
 
-  /* ---------------- 7. بناء اللوحات ---------------- */
-  function renderPanels(rows) {
-    if (!panelsEl) return;
-    rows = rows || [];
-    var limit = parseInt(fRows ? fRows.value : '8', 10) || 8;
-    var q = (uiState.search || '').trim().toUpperCase();
-    var panelOutputs = [];
-
-    PANELS.forEach(function (p) {
-      if (uiState.maximized && uiState.maximized !== p.id) return;
-
-      var list = rows.filter(function (s) {
-        if (!s || !s.symbol) return false;
-        if (q && s.symbol.toUpperCase().indexOf(q) === -1) return false;
-        var longOnly = ['losers', 'halt', 'flush', 'falling'].indexOf(p.id) === -1;
-        if (longOnly && !isHealthy(s)) return false;
-
-
-        return p.test(s);
-      }).sort(p.sort);
-
-      var total = list.length;
-      var maxRows = uiState.maximized === p.id ? 40 : limit;
-      var sliced = list.slice(0, maxRows);
-
-      var prev = prevPanelSyms[p.id] || null;
-      var syms = sliced.map(function (s) { return s.symbol; });
-      if (rows.length > 0) prevPanelSyms[p.id] = syms;
-
-      // تسجيل الأسهم الجديدة في قسم الناطق
-      if (prev && rows.length > 0) {
-        sliced.forEach(function (s) {
-          if (prev.indexOf(s.symbol) === -1) {
-            var now = new Date();
-            var tStr = pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + ':' + pad2(now.getSeconds());
-            liveFeedLogs.unshift({ time: tStr, sym: s.symbol, panel: p.title, price: P(s), chg: C(s) });
-          }
-        });
-        if (liveFeedLogs.length > 30) liveFeedLogs.length = 30; // نحتفظ بآخر 30 حدث
+    var notice = $('gsNotice');
+    var txt = noticeText(state, list);
+    if (notice) {
+      if (txt) {
+        notice.className = 'alert py-2 px-3 small mb-2 alert-' + ui.tone;
+        notice.innerHTML = esc(txt);
+        notice.classList.remove('d-none');
+      } else {
+        notice.classList.add('d-none');
+        notice.innerHTML = '';
       }
+    }
 
-      var head = '<tr><th>SYMBOL</th>' + p.cols.map(function (c) { return '<th>' + COLS[c].h + '</th>'; }).join('') + '</tr>';
-      var body = sliced.length ? sliced.map(function (s) {
-        var isNew = prev && prev.indexOf(s.symbol) === -1;
-        var isPinned = pinnedSyms.indexOf(s.symbol) !== -1;
-        var isHi = uiState.highlightSym === s.symbol;
-        var dirArrow = s._priceDelta > 0 ? '<span style="color:#4ade80;font-size:9px">▲</span>' : (s._priceDelta < 0 ? '<span style="color:#fb7185;font-size:9px">▼</span>' : '');
+    var wrap = $('gsTableWrap');
+    var showTable = list.length > 0 || state === 'empty-ok';
+    if (wrap) {
+      if (showTable) wrap.classList.remove('d-none');
+      else wrap.classList.add('d-none');
+    }
+    var hint = $('gsTableHint');
+    if (hint) {
+      if (showTable) hint.classList.remove('d-none');
+      else hint.classList.add('d-none');
+    }
 
-        var rowCls = [];
-        if (isNew) rowCls.push('sc-new');
-        if (isHi) rowCls.push('sym-highlighted');
-        var ts = trendState(s); if (ts === 'bull') rowCls.push('row-rising'); else if (ts === 'bear') rowCls.push('row-falling');
+    if (!list.length) {
+      if (state === 'empty-ok') {
+        body.innerHTML = '<tr><td colspan="8" class="text-center text-body-secondary py-4">مفيش حاجة عدّت الشروط دلوقتي</td></tr>';
+      } else {
+        body.innerHTML = '';
+      }
+    } else {
+      body.innerHTML = list.map(function (r) {
+        var info = S.info[r.sym] || {};
+        var open = !!(r.signalNow || num(r.dir) > 0);
+        var cls = [];
+        if (r.signalNow) cls.push('gs-sig');
+        else if (num(r.dir) > 0) cls.push('gs-pos');
+        if (r.signalNow && S.flash[r.sym] && S.flash[r.sym] > Date.now()) cls.push('gs-new');
+        if (state === 'error' || state === 'stale') cls.push('gs-old');
 
-        return '<tr data-symbol="' + esc(s.symbol) + '" class="' + rowCls.join(' ') + '">' +
-          '<td class="sy">' + (isPinned ? '⭐' : '') + (ts === 'bull' ? '🟢' : (ts === 'bear' ? '🔴' : '')) + esc(s.symbol) + dirArrow + '</td>' +
-          p.cols.map(function (c) { return '<td class="' + (COLS[c].cls || '') + '">' + COLS[c].f(s) + '</td>'; }).join('') +
-          '</tr>';
-      }).join('') : '<tr><td colspan="' + (p.cols.length + 1) + '" style="text-align:center;padding:22px;color:#94a3b8 !important">' + (rows.length ? 'لا توجد نتائج' : 'جاري التحميل...') + '</td></tr>';
+        var chg = num(info.chg);
+        var chgTxt = chg === null ? '' : (chg > 0 ? '+' : '') + chg.toFixed(1) + '%';
+        var sub = [chgTxt, info.vol ? fmtBig(info.vol) : ''].filter(Boolean).join(' · ');
 
-      panelOutputs.push(
-        '<div class="sc-panel' + (uiState.maximized === p.id ? ' maximized' : '') + '" style="--pc:' + p.color + ';--rbg:' + p.rbg + '">' +
-          '<div class="sc-ph"><div class="sc-ph-left"><span class="sc-ph-num">' + p.num + '</span><span>' + esc(p.title) + '</span></div><div class="sc-ph-right"><span class="sc-ph-cnt">' + total + '</span><button type="button" class="sc-ph-btn" data-max-panel="' + p.id + '" title="تكبير / تصغير">' + (uiState.maximized === p.id ? '🗗' : '⛶') + '</button></div></div>' +
-          '<div class="sc-pb"><table class="sc-pt"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>' +
-        '</div>'
-      );
-    });
+        return '<tr class="' + cls.join(' ') + '" data-gs-sym="' + esc(r.sym) + '">'
+          + '<td><span class="fw-bold" dir="ltr">' + esc(r.sym) + '</span>'
+          + (sub ? '<div class="gs-sub" dir="ltr">' + esc(sub) + '</div>' : '')
+          + '</td>'
+          + '<td class="text-end gs-num"><span dir="ltr">' + fmt(r.price) + '</span></td>'
+          + '<td class="text-end gs-num ' + (num(r.score) !== null && num(r.score) >= f.scoreMin ? 'fw-bold' : 'text-body-secondary') + '">'
+          + (num(r.score) === null ? '—' : r.score) + '</td>'
+          + '<td>' + sigCell(r) + '</td>'
+          + '<td class="text-end gs-num"><span dir="ltr">' + (open ? fmt(r.entry) : '—') + '</span></td>'
+          + '<td class="text-end gs-num text-danger"><span dir="ltr">' + (open ? fmt(r.sl) : '—') + '</span></td>'
+          + '<td class="text-end gs-num text-success"><span dir="ltr">' + (open ? fmt(r.tp1) : '—') + '</span></td>'
+          + '<td class="text-end gs-num text-success"><span dir="ltr">' + (open ? fmt(r.tp2) : '—') + '</span></td>'
+          + '</tr>';
+      }).join('');
+    }
 
-    var cmdBarHtml =
-      '<div class="momo-cmd-bar">' +
-        '<div class="momo-cmd-group"><span style="font-weight:900;color:#38bdf8;letter-spacing:0.5px;font-size:12.5px">⚡ MOMO PRO TERMINAL</span><input type="text" id="momoQuickSearch" class="momo-search" placeholder="🔍 ابحث عن سهم..." value="' + esc(uiState.search) + '">' + (uiState.highlightSym ? '<button type="button" class="momo-btn active" id="momoClearHi">إلغاء التمييز: ' + esc(uiState.highlightSym) + ' ✕</button>' : '') + '</div>' +
-        '<div class="momo-cmd-group"><button type="button" class="momo-btn ' + (uiState.theme === 'royal' ? 'active' : '') + '" data-ui-theme="royal">💎 Royal Glow</button><button type="button" class="momo-btn ' + (uiState.theme === 'oled' ? 'active' : '') + '" data-ui-theme="oled">🌑 OLED</button><button type="button" class="momo-btn ' + (uiState.voice ? 'active' : '') + '" id="momoVoiceBtn">🔊 نطق: ' + (uiState.voice ? 'مفعل' : 'مغلق') + '</button><button type="button" class="momo-btn" id="momoExportCsv">📥 CSV</button></div>' +
-      '</div>';
+    var meta = $('gsMeta');
+    if (meta) {
+      var parts = [];
+      if (S.totalCand) parts.push(S.totalCand + ' عدّوا فلتر السوق');
+      if (S.askedCand) parts.push('اتحسب ' + S.computedCount + '/' + S.askedCand);
+      if (S.pending) parts.push('لسه بيتحسب ' + S.pending);
+      if (S.noData) parts.push(S.noData + ' بدون بيانات كفاية');
+      if (S.busy) parts.push('بيمسح السوق…');
+      meta.textContent = parts.length ? parts.join(' · ') : '—';
+    }
 
-    panelsEl.className = 'sc-grid mb-3 theme-' + uiState.theme;
-    panelsEl.innerHTML = cmdBarHtml + '<div class="momo-grid-wrap" style="--momo-cols:' + uiState.colsPerRow + '">' + panelOutputs.join('') + '</div>';
+    var lastOk = $('gsLastOk');
+    if (lastOk) lastOk.textContent = S.lastOk ? stamp(S.lastOk) : '—';
 
-    // تحديث جدول الناطق (Speaker) بعد رسم اللوحات
-    renderSpeakerTable();
-
-    var searchInp = document.getElementById('momoQuickSearch');
-    if (searchInp) {
-      searchInp.addEventListener('input', function () {
-        uiState.search = searchInp.value;
-        renderPanels(lastScannedRows);
-        var newInp = document.getElementById('momoQuickSearch');
-        if (newInp) { newInp.focus(); newInp.setSelectionRange(newInp.value.length, newInp.value.length); }
-      });
+    var scanned = $('gsScanned');
+    if (scanned) {
+      scanned.textContent = 'أسهم أمريكية (ناسداك/نيويورك/أمكس + OTC) من مصدر TradingView — مش كل بورصات العالم';
     }
   }
 
-  /* ---------------- 7.5. رسم جدول الناطق اللحظي ---------------- */
-  function renderSpeakerTable() {
-    var speakerBody = document.getElementById('speakerRows');
-    if (!speakerBody) return;
+  function render() { paint(); }
 
-    if (!liveFeedLogs.length) {
-      speakerBody.innerHTML = '<tr><td colspan="5" class="text-body-secondary py-4">بانتظار إشارات الرادار اللحظية...</td></tr>';
+  // كاش آخر نتيجة ناجحة — بيتحمّل كـ "قديمة" ومابيتكتبش فوقه نتيجة فاشلة
+  function saveLast() {
+    try {
+      var rows = Object.keys(S.rows).map(function (k) { return S.rows[k]; });
+      localStorage.setItem(K_LAST, JSON.stringify({
+        ts: S.lastOk, info: S.info, rows: rows,
+        total: S.totalCand, asked: S.askedCand, noData: S.noData
+      }));
+    } catch (e) {}
+  }
+
+  function loadLast() {
+    try {
+      var c = JSON.parse(localStorage.getItem(K_LAST) || 'null');
+      if (!c || !c.ts || !c.rows || !c.rows.length) return;
+      c.rows.forEach(function (r) { if (r && r.sym) S.rows[normSym(r.sym)] = r; });
+      S.info = c.info || {};
+      S.totalCand = c.total || 0;
+      S.askedCand = c.asked || 0;
+      S.noData = c.noData || 0;
+      S.computedCount = Object.keys(S.rows).length;
+      S.lastOk = Number(c.ts) || 0;
+      Object.keys(S.rows).forEach(function (s) { if (S.rows[s].signalNow) S.seen[s] = S.rows[s].t; });
+    } catch (e) {}
+  }
+
+  function openChart(sym) {
+    if (typeof window.updateLiveChart === 'function') {
+      window.updateLiveChart(sym, true);
       return;
     }
-
-    speakerBody.innerHTML = liveFeedLogs.map(function (log) {
-      var isUp = log.chg >= 0;
-      var chgColor = isUp ? 'text-success' : 'text-danger';
-      var chgIcon = isUp ? '▲' : '▼';
-
-      return '<tr data-symbol="' + esc(log.sym) + '" style="cursor:pointer">' +
-        '<td class="text-body-secondary" dir="ltr">' + log.time + '</td>' +
-        '<td class="fw-bold text-white fs-6">' + log.sym + '</td>' +
-        '<td><span class="badge bg-secondary bg-opacity-50 text-light">' + esc(log.panel) + '</span></td>' +
-        '<td class="fw-bold" dir="ltr">$' + fmt(log.price, log.price < 1 ? 4 : 2) + '</td>' +
-        '<td class="fw-bold ' + chgColor + '" dir="ltr">' + chgIcon + ' ' + fmt(Math.abs(log.chg), 2) + '%</td>' +
-        '</tr>';
-    }).join('');
-  }
-
-  /* ---------------- 8. بطاقة الفحص العائمة ---------------- */
-  function getOrCreateHud() {
-    var hud = document.getElementById('momoHoverHud');
-    if (!hud) { hud = document.createElement('div'); hud.id = 'momoHoverHud'; document.body.appendChild(hud); }
-    return hud;
-  }
-
-  function showHoverHud(sym, ev) {
-    var s = lastScannedRows.find(function (r) { return r.symbol === sym; });
-    if (!s) return;
-    var hud = getOrCreateHud();
-    var v = computeVerdict(s);
-    var price = num(s.price) || 0; var dec = price < 1 ? 4 : 2; var chg = num(s.changePct) || 0;
-
-    hud.innerHTML =
-      '<div class="hud-hdr"><div><span class="hud-sym">' + esc(s.symbol) + '</span> <small style="color:#cbd5e1">' + esc((s.name || '').slice(0, 18)) + '</small></div><span class="v-pill v-' + v.cls + '" style="font-size:10.5px;padding:2px 6px;border-radius:4px;background:#1e293b;color:#fff;font-weight:800">' + esc(v.label) + '</span></div>' +
-      '<div class="hud-grid">' +
-        '<div><span>السعر:</span> <b>$' + fmt(price, dec) + ' (' + (chg >= 0 ? '+' : '') + fmt(chg, 1) + '%)</b></div>' +
-        '<div><span>MOMO:</span> <b style="color:#fde047">' + v.momo + ' / 100</b></div>' +
-        '<div><span>السيولة:</span> <b>' + fmtBig(s.volume) + '</b></div>' +
-        '<div><span>RVOL:</span> <b style="color:#7dd3fc">' + fmt(v.rvol, 2) + 'x</b></div>' +
-        '<div><span>Float:</span> <b style="color:#fde047">' + fmtBig(s.floatShares) + '</b></div>' +
-        '<div><span>قمة 52W:</span> <b>' + (isNum(s.week52Pos) ? fmt(s.week52Pos, 0) + '%' : '—') + '</b></div>' +
-      '</div>' +
-      (v.tp1 ? ('<div class="hud-targets"><span style="color:#4ade80">TP1: $' + fmt(v.tp1, dec) + '</span><span style="color:#38bdf8">TP2: $' + fmt(v.tp2, dec) + '</span><span style="color:#fb7185">SL: $' + fmt(v.sl, dec) + '</span></div>') : '') +
-      '<div style="font-size:10.5px;color:#f1f5f9;margin-top:5px">' + v.signals.concat(v.risks).map(esc).join(' • ') + '</div>' +
-      '<div style="font-size:9.5px;color:#94a3b8;margin-top:4px;text-align:right">كليك يسار: إرسال للحاسبة | كليك يمين: تثبيت ⭐</div>';
-
-    hud.style.display = 'block';
-    positionHud(ev);
-  }
-
-  function positionHud(ev) {
-    var hud = document.getElementById('momoHoverHud');
-    if (!hud || hud.style.display === 'none') return;
-    var x = ev.clientX + 16; var y = ev.clientY + 16;
-    if (x + 295 > window.innerWidth) x = ev.clientX - 300;
-    if (y + 215 > window.innerHeight) y = ev.clientY - 215;
-    hud.style.left = x + 'px'; hud.style.top = y + 'px';
-  }
-
-  function hideHoverHud() { var hud = document.getElementById('momoHoverHud'); if (hud) hud.style.display = 'none'; }
-
-  if (panelsEl) {
-    panelsEl.addEventListener('mouseover', function (e) { var tr = e.target.closest('tr[data-symbol]'); if (tr) showHoverHud(tr.getAttribute('data-symbol'), e); });
-    panelsEl.addEventListener('mousemove', positionHud);
-    panelsEl.addEventListener('mouseleave', hideHoverHud);
-  }
-
-  /* ---------------- 9. الجدول الرئيسي التفصيلي ---------------- */
-  function renderRow(s) {
-    var v = computeVerdict(s);
-    var price = num(s.price); var dec = (price != null && price < 1) ? 4 : 2; var chg = num(s.changePct);
-    var chgCls = (chg || 0) >= 0 ? 'text-success' : 'text-danger'; var chgIcon = (chg || 0) >= 0 ? '▲' : '▼';
-    var priceStr = isNum(price) ? '$' + fmt(price, dec) : '—'; var chgStr = isNum(chg) ? chgIcon + ' ' + fmt(Math.abs(chg), 2) + '%' : '—';
-    var volStr = fmtBig(s.volume); var rvolStr = v.rvol > 0 ? '<span class="badge bg-dark border border-info text-info">' + fmt(v.rvol, 2) + 'x</span>' : '—';
-    var floatStr = isNum(s.floatShares) ? '<span class="text-warning fw-bold">' + fmtBig(s.floatShares) + '</span>' : '—';
-    var countryStr = (s.country || 'USA').toUpperCase(); var actStr = s.sector || s.industry || '—';
-    var tpSlHtml = '';
-    if (v.tp1 && v.sl && (v.type === 'enter' || v.type === 'watch')) {
-      tpSlHtml = '<div class="d-flex flex-column gap-1 text-start small"><span class="text-success fw-bold">TP1: $' + fmt(v.tp1, dec) + '</span><span class="text-danger fw-bold">SL: $' + fmt(v.sl, dec) + '</span></div>';
-    } else { tpSlHtml = '<span class="text-body-secondary">—</span>'; }
-
-    return '<tr data-symbol="' + esc(s.symbol) + '" style="cursor:pointer" class="align-middle' + (trendState(s) === 'bull' ? ' row-rising' : (trendState(s) === 'bear' ? ' row-falling' : '')) + '">' +
-      '<td class="text-start"><div class="d-flex align-items-center gap-2"><div class="rounded-circle bg-primary bg-opacity-25 d-flex align-items-center justify-content-center text-primary fw-bold" style="width:32px;height:32px;font-size:12px;">' + esc(s.symbol.substring(0, 2)) + '</div><div><div class="fw-bold text-white fs-6">' + esc(s.symbol) + '</div><div class="text-body-secondary" style="font-size:11px;">' + countryStr + '</div></div></div></td>' +
-      '<td class="fw-bold text-white fs-6" dir="ltr">' + priceStr + '</td>' +
-      '<td class="fw-bold ' + chgCls + '" dir="ltr">' + chgStr + '</td>' +
-      '<td class="text-body-secondary" dir="ltr">' + volStr + '</td>' +
-      '<td>' + rvolStr + '</td>' +
-      '<td>' + floatStr + '</td>' +
-      '<td class="text-start"><span class="badge bg-secondary bg-opacity-50 text-light fw-normal">' + esc(actStr) + '</span></td>' +
-      '<td><div class="progress mx-auto" style="height: 5px; width: 60px;"><div class="progress-bar bg-info" role="progressbar" style="width: ' + v.momo + '%"></div></div><small class="text-body-secondary fw-bold">' + v.momo + '/100</small></td>' +
-      '<td><span class="badge v-' + v.cls + ' px-3 py-2 rounded-pill">' + esc(v.label) + '</span></td>' +
-      '<td>' + tpSlHtml + '</td>' +
-      '</tr>';
-  }
-
-  function renderTable(rows) {
-    if (!tbody) return;
-    if (!rows.length) { tbody.innerHTML = '<tr><td colspan="10" class="text-center py-4 text-body-secondary">لا توجد أسهم مطابقة حالياً — جرّب تقليل شرط الـ RVOL أو التغيّر% أو توسيع نطاق البحث</td></tr>'; return; }
-    tbody.innerHTML = rows.map(renderRow).join('');
-  }
-
-  function mainSorter() {
-    var k = fSort ? fSort.value : 'momo';
-    if (k === 'change') return function (a, b) { return C(b) - C(a); };
-    if (k === 'volume') return function (a, b) { return V(b) - V(a); };
-    if (k === 'rvol') return function (a, b) { return R(b) - R(a); };
-    if (k === 'marketCap') return function (a, b) { return (num(b.marketCap) || 0) - (num(a.marketCap) || 0); };
-    return function (a, b) { return M(b) - M(a); };
-  }
-
-  /* ---------------- 10. التنبيهات الصوتية ---------------- */
-  function beep() {
-    try {
-      var ctx = new (window.AudioContext || window.webkitAudioContext)(); var o = ctx.createOscillator(); var g = ctx.createGain();
-      o.connect(g); g.connect(ctx.destination); o.type = 'sine'; o.frequency.value = 880; g.gain.value = 0.08;
-      o.start(); o.frequency.exponentialRampToValueAtTime(1760, ctx.currentTime + 0.15);
-      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3); o.stop(ctx.currentTime + 0.3);
-    } catch (e) { }
-  }
-
-  function speakAlert(symbols) {
-    if (!uiState.voice || !('speechSynthesis' in window)) return;
-    try {
-      window.speechSynthesis.cancel(); var symSpelled = symbols.slice(0, 2).map(function (s) { return s.split('').join(' '); }).join(', and ');
-      var u = new SpeechSynthesisUtterance('Momo Alert! ' + symSpelled + ' breaking out.');
-      u.lang = 'en-US'; u.rate = 1.15; window.speechSynthesis.speak(u);
-    } catch (e) { }
-  }
-
-  function flashNewEnters(rows) {
-    var prev = []; try { prev = JSON.parse(lsGet('scanner-prev-enters', '[]') || '[]'); } catch (e) { }
-    var curr = rows.filter(function (s) { return computeVerdict(s).type === 'enter'; }).map(function (s) { return s.symbol; });
-    var newOnes = curr.filter(function (sym) { return prev.indexOf(sym) === -1; });
-    if (newOnes.length && prev.length) { if (soundEl && soundEl.checked) beep(); if (uiState.voice) speakAlert(newOnes); setStatus('🚀 إشارة دخول جديدة: ' + newOnes.join(', '), 'text-success'); }
-    lsSet('scanner-prev-enters', JSON.stringify(curr));
-  }
-
-  /* ---------------- 11. الربط والتفاعلات ---------------- */
-  function selectStockFromScanner(sym) {
-    hideHoverHud();
-    var row = lastScannedRows.find(function (r) { return r.symbol === sym; });
-    var symInp = getEl('sym'); if (symInp) symInp.value = sym;
-
-    if (row) {
-      var price = num(row.price); var chg = num(row.changePct); var pc = num(row.previousClose || row.prevClose);
-      if (pc == null && price != null && chg != null) pc = price / (1 + (chg / 100));
-      var v = computeVerdict(row);
-      var stockData = { sym: row.symbol, name: row.name || '', activity: row.sector || row.industry || 'مدرج في الاسكانر', price: price, pc: pc, chg: chg, vol: num(row.volume), floatShares: num(row.floatShares), floatPct: num(row.floatPct), mc: num(row.marketCap), bid: num(row.bid) || null, ask: num(row.ask) || null };
-      if (typeof window.renderQuoteCard === 'function') window.renderQuoteCard(stockData);
-      if (typeof window.saveStockToCache === 'function') window.saveStockToCache(stockData);
-      if (price > 0) {
-        var buyInp = getEl('buy'); var sellInp = getEl('sell');
-        if (buyInp) buyInp.value = price; if (v.tp1 && sellInp) sellInp.value = Number(v.tp1.toFixed(price < 1 ? 4 : 2));
-        if (typeof window.calc === 'function') window.calc();
-      }
-      var calcSec = getEl('calcSection'); if (calcSec) calcSec.scrollIntoView({ behavior: 'smooth' });
-      var getBtn = getEl('get'); if (getBtn) getBtn.click();
-    } else {
-      var getBtn2 = getEl('get'); if (getBtn2) getBtn2.click(); var calcSec2 = getEl('calcSection'); if (calcSec2) calcSec2.scrollIntoView({ behavior: 'smooth' });
+    if (typeof window.renderLiveChart === 'function') {
+      window.renderLiveChart(sym, true);
+      return;
     }
+    var section = document.getElementById('chartSection');
+    if (section) section.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  function togglePinSymbol(sym) {
-    var idx = pinnedSyms.indexOf(sym); if (idx === -1) pinnedSyms.push(sym); else pinnedSyms.splice(idx, 1);
-    lsSet(K_PINNED, JSON.stringify(pinnedSyms)); renderPanels(lastScannedRows); renderTable(lastScannedRows.slice(0, parseInt(fLimit ? fLimit.value : '50', 10) || 50));
-  }
+  // ------------------------------ الأحداث ------------------------------
+  function init() {
+    if (!$('gsSection')) return;
 
-  function exportScannerCsv() {
-    if (!lastScannedRows.length) return;
-    var headers = ['Symbol', 'Name', 'Price', 'Change%', 'Volume', 'RVOL', 'Float', 'MarketCap', 'MOMO_Score', 'Verdict', 'TP1', 'SL'];
-    var csvRows = [headers.join(',')];
-    lastScannedRows.forEach(function (s) {
-      var v = computeVerdict(s);
-      csvRows.push([s.symbol, '"' + String(s.name || '').replace(/"/g, '""') + '"', num(s.price) || 0, num(s.changePct) || 0, num(s.volume) || 0, v.rvol ? v.rvol.toFixed(2) : 0, num(s.floatShares) || 0, num(s.marketCap) || 0, v.momo, '"' + v.label + '"', v.tp1 ? v.tp1.toFixed(2) : '', v.sl ? v.sl.toFixed(2) : ''].join(','));
+    loadFilters();
+    loadLast();
+
+    var debounce = null;
+    ['gsPriceMin', 'gsPriceMax', 'gsVolMin', 'gsChgMin', 'gsScoreMin'].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.addEventListener('change', function () {
+        if (debounce) clearTimeout(debounce);
+        debounce = setTimeout(function () { scan(true); }, 600);
+      });
     });
-    var blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'momo_scanner_' + new Date().toISOString().slice(0, 10) + '.csv'; a.click();
-  }
 
-  function onContainerClick(e) {
-    var themeBtn = e.target.closest('[data-ui-theme]'); if (themeBtn) { uiState.theme = themeBtn.getAttribute('data-ui-theme'); saveUiState(); renderPanels(lastScannedRows); return; }
-    if (e.target.closest('#momoVoiceBtn')) { uiState.voice = !uiState.voice; saveUiState(); renderPanels(lastScannedRows); if (uiState.voice) speakAlert(['MOMO']); return; }
-    if (e.target.closest('#momoExportCsv')) { exportScannerCsv(); return; }
-    var maxBtn = e.target.closest('[data-max-panel]'); if (maxBtn) { var pid = maxBtn.getAttribute('data-max-panel'); uiState.maximized = uiState.maximized === pid ? null : pid; renderPanels(lastScannedRows); return; }
-    if (e.target.closest('#momoClearHi')) { uiState.highlightSym = null; renderPanels(lastScannedRows); return; }
-    var symEl = e.target.closest('[data-symbol]'); if (symEl) { selectStockFromScanner(symEl.getAttribute('data-symbol')); }
-  }
+    var reset = $('gsResetBtn');
+    if (reset) {
+      reset.addEventListener('click', function () {
+        try { localStorage.removeItem(K_FILTERS); } catch (e) {}
+        S.filters = mergeFilters(null);
+        fillFilterInputs();
+        scan(true);
+      });
+    }
 
-  function onContextMenu(e) {
-    var symEl = e.target.closest('[data-symbol], [data-hi-sym]');
-    if (symEl) { e.preventDefault(); var sym = symEl.getAttribute('data-symbol') || symEl.getAttribute('data-hi-sym'); if (sym) togglePinSymbol(sym); }
-  }
+    var btn = $('gsScanBtn');
+    if (btn) {
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        btn.textContent = '⏳ جاري المسح…';
+        scan(true);
+        setTimeout(function () {
+          btn.disabled = false;
+          btn.textContent = '🔍 سكان الآن';
+        }, 4000);
+      });
+    }
 
-  if (tbody) { tbody.addEventListener('click', onContainerClick); tbody.addEventListener('contextmenu', onContextMenu); }
-  if (panelsEl) { panelsEl.addEventListener('click', onContainerClick); panelsEl.addEventListener('contextmenu', onContextMenu); }
+    var body = $('gsScanBody');
+    if (body) {
+      body.addEventListener('click', function (e) {
+        var tr = e.target.closest('tr[data-gs-sym]');
+        if (!tr) return;
+        openChart(tr.getAttribute('data-gs-sym'));
+      });
+    }
 
-  /* ---------------- 12. الفلاتر والاتصال ---------------- */
-  function baseFilters(opts) {
-    opts = opts || {}; var filters = [];
-    var pMin = Math.max(PRICE_MIN, fPriceMin ? (num(fPriceMin.value) || PRICE_MIN) : PRICE_MIN); var pMax = Math.min(PRICE_MAX, fPriceMax ? (num(fPriceMax.value) || PRICE_MAX) : PRICE_MAX);
-    var vMin = fVolumeMin ? num(fVolumeMin.value) : null; var vMax = fVolumeMax ? num(fVolumeMax.value) : null;
-    var fltMin = fFloatMin ? num(fFloatMin.value) : null; var fltMax = fFloatMax ? num(fFloatMax.value) : null;
-    var country = fCountry ? fCountry.value : 'all'; var cMin = fCapMin ? num(fCapMin.value) : null;
-
-    if (!opts.noPrice) { if (pMin != null && pMax != null) filters.push({ left: 'close', operation: 'in_range', right: [pMin, pMax] }); else if (pMin != null) filters.push({ left: 'close', operation: 'greater', right: pMin }); else if (pMax != null) filters.push({ left: 'close', operation: 'less', right: pMax }); }
-    if (vMin != null && vMax != null) filters.push({ left: 'volume', operation: 'in_range', right: [vMin, vMax] }); else if (vMin != null) filters.push({ left: 'volume', operation: 'greater', right: vMin }); else if (vMax != null) filters.push({ left: 'volume', operation: 'less', right: vMax });
-    if (fltMin != null && fltMax != null) filters.push({ left: 'float_shares_outstanding', operation: 'in_range', right: [fltMin, fltMax] }); else if (fltMin != null) filters.push({ left: 'float_shares_outstanding', operation: 'greater', right: fltMin }); else if (fltMax != null) filters.push({ left: 'float_shares_outstanding', operation: 'less', right: fltMax });
-    if (cMin != null && cMin > 0) filters.push({ left: 'market_cap_basic', operation: 'greater', right: cMin });
-    if (country !== 'all') filters.push({ left: 'country', operation: 'equal', right: country });
-    var market = fMarket ? fMarket.value : 'all';
-    if (market === 'nasdaq') filters.push({ left: 'exchange', operation: 'equal', right: 'NASDAQ' }); else if (market === 'nyse') filters.push({ left: 'exchange', operation: 'equal', right: 'NYSE' }); else if (market === 'amex') filters.push({ left: 'exchange', operation: 'equal', right: 'AMEX' });
-    filters.push({ left: 'type', operation: 'equal', right: 'stock' });
-    return filters;
-  }
-
-  function largeCapFilters() {
-    var filters = [{ left: 'close', operation: 'greater', right: 0 }, { left: 'market_cap_basic', operation: 'greater', right: 1e10 }, { left: 'volume', operation: 'greater', right: 1000000 }, { left: 'type', operation: 'equal', right: 'stock' }];
-    var market = fMarket ? fMarket.value : 'all';
-    if (market === 'nasdaq') filters.push({ left: 'exchange', operation: 'equal', right: 'NASDAQ' }); else if (market === 'nyse') filters.push({ left: 'exchange', operation: 'equal', right: 'NYSE' }); else if (market === 'amex') filters.push({ left: 'exchange', operation: 'equal', right: 'AMEX' });
-    return filters;
-  }
-
-  var scanning = false; var autoTimer = null;
-
-  function getWorkerBase() {
-    var apiInput = getEl('api'); var b = (apiInput && apiInput.value ? apiInput.value : '').trim().replace(/\/+$/, '');
-    if (!b) b = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev';
-    if (!/^https?:\/\//i.test(b)) b = 'https://' + b; return b;
-  }
-
-  function postScan(base, filters, sortBy, sortOrder, limit) {
-    return fetch(base + '/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filters: filters, sort: { sortBy: sortBy, sortOrder: sortOrder }, range: [0, limit] }) })
-      .then(function (r) { return r.json().then(function (j) { if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status)); return j.data || []; }); });
-  }
-
-  var QUOTE_BASE_DEFAULT = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev/'; var quoteFeed = null;
-  function getQuoteBase() { var b = ''; try { b = localStorage.getItem('quoteBase') || ''; } catch (e) {} b = (b || QUOTE_BASE_DEFAULT).trim().replace(/\/+$/, ''); if (!/^https?:\/\//i.test(b)) b = 'https://' + b; return b; }
-
-  function fetchQuotes(symbols) {
-    quoteFeed = null; if (!symbols.length) return Promise.resolve({});
-    return new Promise(function (resolve) {
-      var done = false; function finish(v) { if (!done) { done = true; clearTimeout(timer); resolve(v); } }
-      var timer = setTimeout(function () { finish({}); }, 3500);
-      fetch(getQuoteBase() + '/quotes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ symbols: symbols }) })
-        .then(function (r) { return r.json(); }).then(function (j) { if (j && j.ok && j.data) { if (!done) quoteFeed = j.feed || null; finish(j.data); } else finish({}); }).catch(function () { finish({}); });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && !S.busy && Date.now() - S.lastOk > POLL_MS) scan(true);
     });
+
+    paint();
+    scan(true);
   }
 
-  function applyQuote(s, q) { if (!q) return; var b = num(q.bid), a = num(q.ask); if (b > 0 && a > 0 && a > b) { s.bid = b; s.ask = a; s._quoteTs = q.t || null; } }
-
-  function doScan() {
-    if (scanning) return; scanning = true; if (scanBtn) scanBtn.disabled = true;
-    setStatus('⏳ جاري مسح السوق بالرادار الفائق...', 'text-warning');
-
-    var base = getWorkerBase(); var bf = baseFilters(); var soft = function () { return []; };
-
-    Promise.all([postScan(base, bf, 'change', 'desc', 150), postScan(base, bf, 'volume', 'desc', 150).catch(soft), postScan(base, bf, 'change', 'asc', 60).catch(soft)])
-      .then(function (parts) {
-        var qsyms = [], seen = {}; parts.forEach(function (arr) { arr.forEach(function (s) { if (s && s.symbol && !seen[s.symbol]) { seen[s.symbol] = 1; qsyms.push(s.symbol); } }); });
-        return fetchQuotes(qsyms).then(function (qm) { return { parts: parts, qm: qm }; });
-      })
-      .then(function (res) {
-        var parts = res.parts, qm = res.qm; var map = {}; var all = [];
-        parts.forEach(function (arr) {
-          arr.forEach(function (s) {
-            if (!s || !s.symbol || map[s.symbol]) return; if (P(s) < PRICE_MIN || P(s) > PRICE_MAX) return; map[s.symbol] = true; applyQuote(s, qm[s.symbol]); enrichStockMetrics(s); enrichHistory(s); all.push(s);
-          });
-        });
-
-        var nextSnap = {}; all.forEach(function (s) { nextSnap[s.symbol] = { price: num(s.price) || 0, vol: num(s.volume) || 0, chg: num(s.changePct) || 0 }; });
-        prevStockSnapshot = nextSnap; lastScannedRows = all;
-
-        renderPanels(all);
-
-        var chgMin = fChangeMin ? num(fChangeMin.value) : null; var rvMin = fRvolMin ? num(fRvolMin.value) : null;
-        var vFilter = fVerdict ? fVerdict.value : ''; var pMin = fPriceMin ? num(fPriceMin.value) : null; var pMax = fPriceMax ? num(fPriceMax.value) : null;
-
-        var main = all.filter(function (s) {
-          var p = P(s); if (pMin != null && p < pMin) return false; if (pMax != null && p > pMax) return false;
-          if (chgMin != null && C(s) < chgMin && trendState(s) !== 'bear') return false; if (rvMin != null && rvMin > 0 && R(s) < rvMin) return false;
-          if (vFilter && computeVerdict(s).type !== vFilter) return false; if (P(s) < PRICE_MIN || P(s) > PRICE_MAX) return false; return true;
-        });
-
-        main.sort(mainSorter()); var lim = parseInt(fLimit ? fLimit.value : '50', 10) || 50;
-        var shown = main.slice(0, lim); renderTable(shown); flashNewEnters(all);
-
-        var now = new Date(); if (lastUpdate) lastUpdate.textContent = pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + ':' + pad2(now.getSeconds());
-        if (countEl) countEl.textContent = shown.length + ' / ' + all.length;
-        var nq = all.filter(function (s) { return s._realSpread; }).length;
-        var nbboTxt = !quoteFeed ? ' · ⚠️ NBBO غير متاح' : (quoteFeed === 'sip' ? ' · NBBO SIP ' : ' · ⚠️ IEX فقط ') + nq + '/' + all.length;
-        setStatus('✅ تم تحليل ' + all.length + ' سهم بنجاح' + nbboTxt, 'text-success');
-      })
-      .catch(function (e) { console.error('Scanner Error:', e); setStatus('❌ ' + (e.message || 'فشل الاتصال بالـ Worker'), 'text-danger'); })
-      .finally(function () { scanning = false; if (scanBtn) scanBtn.disabled = false; });
+  // للتجربة البرمجية فقط (node) — مش بيتفعّل في الصفحة
+  if (typeof window !== 'undefined' && window.__GS_TEST__) {
+    window.__GS = {
+      buildFilters: buildFilters,
+      marketCandidates: marketCandidates,
+      scalpScan: scalpScan,
+      passes: passes,
+      ordered: ordered,
+      rank: rank,
+      mergeFilters: mergeFilters,
+      computeState: computeState,
+      noticeText: noticeText,
+      paint: paint,
+      scan: scan,
+      saveLast: saveLast,
+      loadLast: loadLast,
+      state: S,
+      DEFAULTS: DEFAULTS
+    };
   }
 
-  function startAuto() { stopAuto(); if (!autoEl || !autoEl.checked) return; autoTimer = setInterval(doScan, AUTO_MS); }
-  function stopAuto() { if (autoTimer) { clearInterval(autoTimer); autoTimer = null; } }
-
-  if (autoEl) autoEl.addEventListener('change', function () { if (autoEl.checked) startAuto(); else stopAuto(); });
-  if (scanBtn) scanBtn.addEventListener('click', doScan);
-  if (stopBtn) stopBtn.addEventListener('click', function () { if (autoEl) autoEl.checked = false; stopAuto(); setStatus('⏸️ متوقف', 'text-body-secondary'); });
-
-  allFilterEls.forEach(function (el) { if (!el) return; el.addEventListener('change', function () { normalizePriceInputs(); saveFilters(); doScan(); }); });
-
-  if (resetBtn) resetBtn.addEventListener('click', function () {
-    if (fPriceMin) fPriceMin.value = '1'; if (fPriceMax) fPriceMax.value = '20';
-    if (fVolumeMin) fVolumeMin.value = '100000'; if (fVolumeMax) fVolumeMax.value = '';
-    if (fFloatMin) fFloatMin.value = ''; if (fFloatMax) fFloatMax.value = '';
-    if (fCountry) fCountry.value = 'usa'; if (fCapMin) fCapMin.value = '0';
-    if (fChangeMin) fChangeMin.value = '2'; if (fRvolMin) fRvolMin.value = '1.2';
-    if (fMarket) fMarket.value = 'all'; if (fLimit) fLimit.value = '50';
-    if (fVerdict) fVerdict.value = ''; if (fSort) fSort.value = 'momo'; if (fRows) fRows.value = '8';
-    saveFilters(); doScan();
-  });
-
-  renderPanels([]);
-  doScan();
-  if (autoEl && autoEl.checked) startAuto();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 })();

@@ -306,158 +306,190 @@
     </section>
 
     <!-- ========== PRO GLOBAL SCANNER ========== -->
-    <section class="card shadow-sm mb-3 border-success border-opacity-50" id="scannerSection">
+    <!-- 4. GLOBAL SCANNER: اسكانر السوق (أسهم أمريكية من TradingView → Scalp Pro) -->
+    <section class="card shadow-sm mb-3 border-info border-opacity-50" id="gsSection">
+        <style>
+            #gsScanTable {
+                font-size: .88rem;
+            }
+
+            #gsScanTable thead th {
+                position: sticky;
+                top: 0;
+                z-index: 2;
+                background: var(--bs-body-bg, #fff);
+                font-size: .78rem;
+                font-weight: 600;
+                white-space: nowrap;
+                border-bottom: 1px solid var(--bs-border-color, #dee2e6);
+            }
+
+            #gsScanTable td {
+                white-space: nowrap;
+                vertical-align: middle;
+            }
+
+            #gsScanTable tbody tr {
+                cursor: pointer;
+            }
+
+            #gsScanTable tbody tr:hover {
+                background: var(--bs-tertiary-bg, #f8f9fa);
+            }
+
+            #gsScanTable tbody tr.gs-sig td:first-child {
+                border-inline-start: 3px solid var(--bs-warning);
+            }
+
+            #gsScanTable tbody tr.gs-pos td:first-child {
+                border-inline-start: 3px solid var(--bs-success);
+            }
+
+            #gsScanTable tbody tr.gs-old {
+                opacity: .6;
+            }
+
+            #gsScanTable tr.gs-new {
+                animation: gsFlash 1.8s ease-out 1;
+            }
+
+            @keyframes gsFlash {
+                from {
+                    background-color: rgba(255, 193, 7, .45);
+                }
+
+                to {
+                    background-color: transparent;
+                }
+            }
+
+            .gs-num {
+                font-variant-numeric: tabular-nums;
+            }
+
+            .gs-sub {
+                font-size: .68rem;
+                color: var(--bs-secondary-color, #6c757d);
+                line-height: 1.25;
+                white-space: nowrap;
+            }
+
+            #gsFiltersBox summary {
+                cursor: pointer;
+                list-style: none;
+            }
+
+            #gsFiltersBox summary::-webkit-details-marker {
+                display: none;
+            }
+
+            #gsFiltersBox summary::before {
+                content: '▸ ';
+            }
+
+            #gsFiltersBox[open] summary::before {
+                content: '▾ ';
+            }
+
+            #gsFilterSummary {
+                color: var(--bs-secondary-color, #6c757d);
+                font-weight: 400;
+            }
+        </style>
+
         <div class="card-header bg-transparent d-flex flex-wrap justify-content-between align-items-center gap-2">
-            <div>
-                <h2 class="h5 fw-bold mb-0">📡 رادار الأسهم الذكي (Advanced Scanner)</h2>
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+                <h2 class="h5 fw-bold mb-0">🌍 اسكانر السوق (Scalp Pro)</h2>
+                <span class="badge bg-info text-dark fw-bold" id="gsCountBadge">0 سهم</span>
+                <span class="badge bg-secondary" id="gsStateBadge">بيتمسح…</span>
             </div>
             <div class="d-flex flex-wrap align-items-center gap-3">
-                <div class="form-check form-switch mb-0">
-                    <input class="form-check-input" type="checkbox" id="scannerAuto" checked />
-                    <label class="form-check-label small" for="scannerAuto">تحديث تلقائي</label>
-                </div>
-                <div class="form-check form-switch mb-0">
-                    <input class="form-check-input" type="checkbox" id="scannerSound" checked />
-                    <label class="form-check-label small" for="scannerSound">🔔 صوت</label>
-                </div>
+                <span class="small text-body-secondary">آخر مسح ناجح: <b id="gsLastOk" dir="ltr">—</b></span>
+                <button type="button" class="btn btn-sm btn-outline-info fw-semibold" id="gsScanBtn">
+                    🔍 سكان الآن
+                </button>
             </div>
         </div>
 
         <div class="card-body">
-            <!-- Filters -->
-            <div class="bg-body-tertiary p-3 rounded-3 mb-4 border">
-                <div class="row g-3 align-items-end">
-                    <div class="col-12 col-md-6 col-xl-3">
-                        <label class="form-label small text-body-secondary mb-1 fw-bold">💰 السعر ($)</label>
-                        <div class="input-group input-group-sm">
-                            <input type="number" class="form-control" id="filterPriceMin" value="1"
-                                step="0.5" dir="ltr" />
-                            <span class="input-group-text">-</span>
-                            <input type="number" class="form-control" id="filterPriceMax" value="20"
-                                step="0.5" dir="ltr" />
-                        </div>
-                    </div>
-                    <div class="col-12 col-md-6 col-xl-3">
-                        <label class="form-label small text-body-secondary mb-1 fw-bold">📊 الفوليوم</label>
-                        <div class="input-group input-group-sm">
-                            <input type="number" class="form-control" id="filterVolumeMin" value="100000"
-                                step="50000" dir="ltr" />
-                            <span class="input-group-text">-</span>
-                            <input type="number" class="form-control" id="filterVolumeMax" step="100000"
-                                dir="ltr" />
-                        </div>
-                    </div>
-                    <div class="col-12 col-md-6 col-xl-3">
-                        <label class="form-label small text-body-secondary mb-1 fw-bold">💎 Free Float</label>
-                        <div class="input-group input-group-sm">
-                            <input type="number" class="form-control" id="filterFloatMin" placeholder="من"
-                                step="1000000" dir="ltr" />
-                            <span class="input-group-text">-</span>
-                            <input type="number" class="form-control" id="filterFloatMax" placeholder="إلى"
-                                step="1000000" dir="ltr" />
-                        </div>
-                    </div>
-                    <div class="col-12 col-md-6 col-xl-3">
-                        <label class="form-label small text-body-secondary mb-1 fw-bold">🌍 البلد / البورصة</label>
-                        <div class="input-group input-group-sm">
-                            <select class="form-select" id="filterCountry">
-                                <option value="all">كل البلدان</option>
-                                <option value="usa" selected>USA</option>
-                            </select>
-                            <select class="form-select" id="filterMarket">
-                                <option value="all">كل البورصات</option>
-                                <option value="nasdaq">NASDAQ</option>
-                                <option value="nyse">NYSE</option>
-                                <option value="amex">AMEX</option>
-                            </select>
-                        </div>
-                    </div>
-                </div>
-                <div class="row g-3 align-items-end mt-2 pt-2 border-top border-secondary border-opacity-25">
-                    <div class="col-6 col-md-2">
-                        <label class="form-label small text-body-secondary mb-1">أقل تغيّر (%)</label>
-                        <input type="number" class="form-control form-control-sm" id="filterChangeMin" value="2"
+            <!-- بار الفلاتر المضغوط -->
+            <details class="border rounded px-2 py-1 mb-2" id="gsFiltersBox">
+                <summary class="small fw-semibold">
+                    ⚙️ فلاتر المسح <span id="gsFilterSummary" class="fw-normal"></span>
+                </summary>
+                <div class="row g-2 align-items-end pt-2">
+                    <div class="col-6 col-sm-4 col-md-2">
+                        <label class="form-label small text-body-secondary mb-1" for="gsPriceMin">السعر من ($)</label>
+                        <input type="number" class="form-control form-control-sm" id="gsPriceMin" min="0"
                             step="0.5" dir="ltr" />
                     </div>
-                    <div class="col-6 col-md-2">
-                        <label class="form-label small text-body-secondary mb-1">أقل RVOL</label>
-                        <input type="number" class="form-control form-control-sm" id="filterRvolMin" value="1.2"
-                            step="0.1" dir="ltr" />
+                    <div class="col-6 col-sm-4 col-md-2">
+                        <label class="form-label small text-body-secondary mb-1" for="gsPriceMax">السعر إلى ($)</label>
+                        <input type="number" class="form-control form-control-sm" id="gsPriceMax" min="0"
+                            step="0.5" dir="ltr" />
                     </div>
-                    <div class="col-6 col-md-2">
-                        <label class="form-label small text-body-secondary mb-1">فلتر القرار</label>
-                        <select class="form-select form-select-sm" id="filterVerdict">
-                            <option value="">الكل</option>
-                            <option value="enter">🚀 ادخل فوراً</option>
-                            <option value="watch">👀 مراقبة</option>
-                            <option value="danger">🛑 خطر</option>
-                        </select>
+                    <div class="col-6 col-sm-4 col-md-2">
+                        <label class="form-label small text-body-secondary mb-1" for="gsVolMin">أقل فوليوم</label>
+                        <input type="number" class="form-control form-control-sm" id="gsVolMin" min="0"
+                            step="100000" dir="ltr" />
                     </div>
-                    <div class="col-6 col-md-2">
-                        <label class="form-label small text-body-secondary mb-1">عدد الصفوف</label>
-                        <select class="form-select form-select-sm" id="filterLimit">
-                            <option value="50" selected>50</option>
-                            <option value="100">100</option>
-                            <option value="200">200</option>
-                        </select>
+                    <div class="col-6 col-sm-4 col-md-2">
+                        <label class="form-label small text-body-secondary mb-1" for="gsChgMin">أقل تغير (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="gsChgMin" min="-50"
+                            step="1" dir="ltr" />
                     </div>
-                    <div class="col-12 col-md-4 text-end">
-                        <button type="button" class="btn btn-sm btn-outline-secondary fw-semibold" id="scannerReset">🔄
-                            استعادة</button>
-                        <button type="button" class="btn btn-success btn-sm fw-bold px-4" id="scannerBtn">🚀 ابحث
-                            الآن</button>
+                    <div class="col-6 col-sm-4 col-md-2">
+                        <label class="form-label small text-body-secondary mb-1" for="gsScoreMin">أقل سكور</label>
+                        <input type="number" class="form-control form-control-sm" id="gsScoreMin" min="0"
+                            max="100" step="5" dir="ltr" />
+                    </div>
+                    <div class="col-6 col-sm-4 col-md-2">
+                        <button type="button" class="btn btn-sm btn-outline-secondary w-100" id="gsResetBtn">↺
+                            الافتراضي</button>
                     </div>
                 </div>
+            </details>
+
+            <!-- حالة المسح: مسح ناجح وفاضي / فشل / بيانات قديمة / نقص بيانات -->
+            <div class="alert d-none py-2 px-3 small mb-2" id="gsNotice" role="status"></div>
+
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2 small">
+                <span class="text-body-secondary" id="gsMeta">—</span>
+                <span class="text-body-secondary" id="gsTableHint">الجدول: اللي عدّى شروط Scalp Pro بس (حد أقصى 10
+                    صفوف)</span>
             </div>
 
-            <!-- View Toggle & Status -->
-            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-                <div class="btn-group btn-group-sm" role="group">
-                    <button type="button" class="btn btn-outline-primary active" id="btnViewTable" data-view="table">📋
-                        عرض الجدول</button>
-                    <button type="button" class="btn btn-outline-primary" id="btnViewPanels" data-view="panels">🧩 عرض
-                        اللوحات (Momo)</button>
-                </div>
-                <div class="d-flex align-items-center gap-3 small">
-                    <span id="scannerStatus" class="fw-semibold text-success">جاهز للمسح</span>
-                    <span class="text-body-secondary">النتائج: <b id="scannerCount">0</b></span>
-                    <span class="text-body-secondary">آخر تحديث: <b id="scannerLastUpdate"
-                            dir="ltr">--:--:--</b></span>
-                </div>
-            </div>
-
-            <!-- Momo Panels -->
-            <div id="scannerPanels" class="sc-grid mb-3" dir="ltr" style="display: none;"></div>
-
-            <!-- Table View -->
-            <div id="tableContainer" class="table-responsive" style="max-height: 650px;">
-                <table class="table table-sm table-hover table-striped align-middle mb-0 scanner-table text-center">
-                    <thead class="sticky-top bg-body-tertiary shadow-sm" style="z-index: 10;">
+            <div class="table-responsive border rounded" id="gsTableWrap">
+                <table class="table table-sm table-hover align-middle mb-0" id="gsScanTable">
+                    <thead>
                         <tr>
                             <th>السهم</th>
-                            <th>السعر</th>
-                            <th>التغيّر</th>
-                            <th>الفوليوم</th>
-                            <th>RVOL</th>
-                            <th>Float</th>
-                            <th>البلد / القطاع</th>
-                            <th>MOMO Score</th>
-                            <th>القرار</th>
-                            <th>الأهداف</th>
+                            <th class="text-end">السعر</th>
+                            <th class="text-end">السكور</th>
+                            <th>الإشارة</th>
+                            <th class="text-end">الدخول</th>
+                            <th class="text-end">SL</th>
+                            <th class="text-end">TP1</th>
+                            <th class="text-end">TP2</th>
                         </tr>
                     </thead>
-                    <tbody id="scannerRows">
+                    <tbody id="gsScanBody">
                         <tr>
-                            <td colspan="10" class="text-center py-5 text-body-secondary">
-                                <div class="spinner-border text-success mb-3"></div>
-                                <p class="mb-0">جاري مسح السوق...</p>
-                            </td>
+                            <td colspan="8" class="text-center text-body-secondary py-4">بيتصل بالسكانر…</td>
                         </tr>
                     </tbody>
                 </table>
             </div>
+
+            <div class="d-flex flex-wrap justify-content-between gap-2 mt-2 small text-body-secondary">
+                <span id="gsScanned">أسهم أمريكية (ناسداك/نيويورك/أمكس + OTC) من مصدر TradingView — مش كل بورصات
+                    العالم</span>
+                <span>الحساب من شموع دقيقة على Alpaca (فيد IEX). حساب إشارات زي مؤشر Pine، مش توصية شراء أو بيع.</span>
+            </div>
         </div>
     </section>
+    <script src="{{ asset('assets/js/global-scanner.js') }}" defer></script>
+
 
     <!-- ========== US Sessions & World Markets ========== -->
     <div class="row g-3 mb-3">
