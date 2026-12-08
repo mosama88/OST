@@ -2,6 +2,7 @@
    LIVE TRADINGVIEW CHART + PINE SCRIPT SCALPING ENGINE (assets/js/chart.js)
    EMA 9 (Red), EMA 200 (Blue), VWAP (Green) @ 1m + Pine Script Overlay Colors
    + REAL vs FAKE BREAKOUT detector (momentum scalping)
+   يشتغل في كل الجلسات: Pre-market + Regular + After-hours (بدون أي فلتر جلسة)
 ============================================================================ */
 (function () {
   "use strict";
@@ -174,6 +175,31 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
       .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
   }
 
+
+  // ---------------------------------------------------------------------------
+  // أسعار الجلسات الممتدة: لو السوق pre/after نستخدم سعر الجلسة دي مش إغلاق العادية
+  // ---------------------------------------------------------------------------
+  function firstPos(o, keys) {
+    for (const k of keys) {
+      const v = o ? o[k] : undefined;
+      if (isNum(v) && Number(v) > 0) return Number(v);
+    }
+    return 0;
+  }
+
+  function pickLivePrice(o, fallback) {
+    if (!o) return fallback || 0;
+    const st = String(o.marketState || o.market_state || o.session || '').toUpperCase();
+    const pre = firstPos(o, ['preMarketPrice', 'premarketPrice', 'premarket_price', 'pre_market_price', 'premarket_close']);
+    const post = firstPos(o, ['postMarketPrice', 'postmarketPrice', 'postmarket_price', 'post_market_price', 'postmarket_close']);
+    if (st.startsWith('PRE') && pre) return pre;
+    if ((st.startsWith('POST') || st === 'CLOSED') && post) return post;
+    const reg = firstPos(o, ['price', 'regularMarketPrice', 'c']);
+    // مفيش marketState: خد سعر الجلسة الممتدة لو موجود (الأحدث)
+    if (!st) return pre || post || reg || fallback || 0;
+    return reg || pre || post || fallback || 0;
+  }
+
   function getWorkerBase() {
     const apiInput = document.getElementById('api');
     // تصحيح: الـ regex القديم كان بيدور على علامة $ حرفية بدل نهاية النص
@@ -221,6 +247,12 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
       last.v += vDelta;
     } else {
       const o = last ? last.c : p;
+      // املا الدقايق الفاضية بشموع مسطحة (pre/after فيها تيكات قليلة) عشان الـ EMA والرينج يفضلوا مظبوطين
+      if (last && t - last.t > 60000 && t - last.t <= 30 * 60000) {
+        for (let gt = last.t + 60000; gt < t; gt += 60000) {
+          st.candles.push({ t: gt, o: last.c, h: last.c, l: last.c, c: last.c, v: 0 });
+        }
+      }
       st.candles.push({ t, o, h: Math.max(o, p), l: Math.min(o, p), c: p, v: vDelta });
       if (st.candles.length > BO_CONFIG.maxCandles) st.candles.shift();
     }
@@ -434,8 +466,9 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
       if (scanRes.ok) {
         const sj = await scanRes.json();
         const row = (sj.data || []).find(item => String(item.symbol).toUpperCase() === cleanSym);
-        if (row && isNum(row.price) && Number(row.price) > 0) {
-          return computePineFromStockRow(cleanSym, row, true);
+        const rowPx = row ? pickLivePrice(row, 0) : 0;
+        if (row && rowPx > 0) {
+          return computePineFromStockRow(cleanSym, Object.assign({}, row, { price: rowPx }), true);
         }
       }
     } catch (e) {}
@@ -445,7 +478,7 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
       if (qRes.ok) {
         const qj = await qRes.json();
         const cached = getCachedStockForSym(cleanSym);
-        const price = Number(qj.price || qj.regularMarketPrice || qj.c || cached?.price || 0);
+        const price = pickLivePrice(qj, Number(cached?.price || 0));
         if (price > 0) {
           return computePineFromStockRow(cleanSym, {
             price: price,
@@ -787,6 +820,8 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
           symbol: cleanSym,
           interval: currentInterval,
           timezone: "America/New_York",
+          session: "extended",          // pre-market + after-hours على الشارت
+          extended_hours: true,
           theme: getTheme(),
           style: "1",
           locale: "ar_AE",
