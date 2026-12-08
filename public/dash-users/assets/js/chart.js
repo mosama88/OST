@@ -204,7 +204,7 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
     const apiInput = document.getElementById('api');
     // تصحيح: الـ regex القديم كان بيدور على علامة $ حرفية بدل نهاية النص
     let b = (apiInput && apiInput.value ? apiInput.value : '').trim().replace(/\/+$/, '');
-    if (!b) b = 'https://small-disk-18d3stock-proxy.osamaanit.workers.dev';
+   if (!b) b = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev';
     if (!/^https?:\/\//i.test(b)) b = 'https://' + b;
     return b;
   }
@@ -449,107 +449,69 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
 
   // ===========================================================================
 
+  // ===========================================================================
+  // [تعديل 1 من 3] محرك Scalp Pro الحقيقي: شموع دقيقة من Alpaca عبر /bars
+  // بيستبدل التقدير القديم من صف بيانات الـ screener
+  // ===========================================================================
+  function showEngineStatus(sym, msg) {
+    const hud = document.getElementById('chartSniperHud');
+    if (!hud) return;
+    hud.innerHTML = `
+      <div class="sniper-hud-box" dir="rtl" style="border-top-color:#f87171;">
+        <div class="fw-bold mb-1">⚠️ مفيش شموع دقيقة من Alpaca</div>
+        <div class="small" dir="auto">${esc(msg)}</div>
+        <div class="small text-body-secondary mt-1">
+          السهم: <b dir="ltr">${esc(sym)}</b> — اتأكد إن الـ worker فيه مسار <code>/bars</code>
+          وإن <code>ALPACA_KEY_ID</code> و <code>ALPACA_SECRET_KEY</code> متظبطين في env بتاعته (feed=iex).
+        </div>
+      </div>`;
+  }
+
+  // عنوان الـ worker اللي فيه مسار /bars (worker الـ Scalp Pro).
+  // لو غيّرت الـ worker، عدّل الرابط هنا أو حط input بـ id="scalpApi" أو localStorage.mh_scalp_api
+  function getBarsBase() {
+    const inp = document.getElementById('scalpApi');
+    let b = (inp && inp.value ? inp.value : '').trim().replace(/\/+$/, '');
+    if (!b) b = localStorage.getItem('mh_scalp_api') || 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev/';
+    if (!/^https?:\/\//i.test(b)) b = 'https://' + b;
+    return b;
+  }
+
   async function evaluatePineStrategyLive(symbol, interval) {
     const cleanSym = String(symbol).trim().toUpperCase();
-    const base = getWorkerBase();
+    if (!cleanSym) return null;
+
+    if (!window.ScalpPro || typeof window.ScalpPro.computeLive !== 'function') {
+      showEngineStatus(cleanSym, 'ملف scalp-pro-engine.js مش محمّل في الصفحة.');
+      return null;
+    }
 
     try {
-      const scanRes = await fetch(base + '/scan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filters: [{ left: 'name', operation: 'equal', right: cleanSym }],
-          range: [0, 5]
-        })
-      });
-
-      if (scanRes.ok) {
-        const sj = await scanRes.json();
-        const row = (sj.data || []).find(item => String(item.symbol).toUpperCase() === cleanSym);
-        const rowPx = row ? pickLivePrice(row, 0) : 0;
-        if (row && rowPx > 0) {
-          return computePineFromStockRow(cleanSym, Object.assign({}, row, { price: rowPx }), true);
-        }
-      }
-    } catch (e) {}
-
-    try {
-      const qRes = await fetch(`${base}/?symbol=${encodeURIComponent(cleanSym)}`);
-      if (qRes.ok) {
-        const qj = await qRes.json();
-        const cached = getCachedStockForSym(cleanSym);
-        const price = pickLivePrice(qj, Number(cached?.price || 0));
-        if (price > 0) {
-          return computePineFromStockRow(cleanSym, {
-            price: price,
-            changePct: Number(qj.changePercent || qj.dp || cached?.chg || 0),
-            high: Number(qj.high || qj.regularMarketDayHigh || qj.h || 0),
-            low: Number(qj.low || qj.regularMarketDayLow || qj.l || 0),
-            open: Number(qj.open || qj.regularMarketOpen || qj.o || 0),
-            volume: qj.volume || qj.regularMarketVolume || qj.v,
-            vwapDiff: qj.vwapDiff
-          }, true);
-        }
-      }
-    } catch (e) {}
-
+      const live = await window.ScalpPro.computeLive(cleanSym, getBarsBase());
+      if (live && live.ok) return live;
+      showEngineStatus(cleanSym, (live && live.error) ? live.error : 'رد غير معروف من الـ worker');
+    } catch (e) {
+      showEngineStatus(cleanSym, 'فشل حساب المؤشرات: ' + (e && e.message ? e.message : e));
+    }
     return null;
   }
 
+  // ===========================================================================
+  // [تعديل 2 من 3] computePineFromStockRow بقى بياخد آخر نتيجة محسوبة من المحرك
+  // (الشموع بتيجي async من /bars، والتحديث كل 15 ثانية من pinePollTimer)
+  // ===========================================================================
   function computePineFromStockRow(symbol, row, record = false) {
-    const close = Number(row.price);
+    const cleanSym = String(symbol).trim().toUpperCase();
 
-    // تسجيل التيك لبناء شموع 1m (فقط من البيانات الحية، مش من الكاش)
-    if (record) recordTick(symbol, close, row.volume);
+    // تسجيل التيك لبناء شموع 1m بتاع محرك الاختراقات (زي ما كان)
+    if (record && row && isNum(row.price)) recordTick(cleanSym, Number(row.price), row.volume);
 
-    const chgPct = Number(row.changePct ?? row.chg ?? 0);
-    const prevClose = close / (1 + (chgPct / 100));
+    const live = (window.ScalpPro && window.ScalpPro.getLast) ? window.ScalpPro.getLast(cleanSym) : null;
+    if (!live || !live.ok) return null;
 
-    const high = (isNum(row.high) && Number(row.high) >= close) ? Number(row.high) : Math.max(close, prevClose) * 1.02;
-    const low = (isNum(row.low) && Number(row.low) > 0 && Number(row.low) <= close) ? Number(row.low) : Math.min(close, prevClose) * 0.98;
-
-    let myVwap;
-    if (isNum(row.vwapDiff)) {
-      myVwap = close / (1 + (Number(row.vwapDiff) / 100));
-    } else {
-      myVwap = (high + low + close) / 3;
-    }
-
-    const momentumFactor = chgPct / 100;
-    const emaFast = close * (1 - (momentumFactor * 0.08));
-    const emaSlow = close * (1 - (momentumFactor * 0.35));
-
-    const dayTrueRange = Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
-    const myAtr = Math.max(close * 0.008, dayTrueRange * 0.16);
-
-    const isBullish = (emaFast >= emaSlow) && (close >= myVwap * 0.998);
-    const isBearish = (emaFast < emaSlow) && (close < myVwap * 0.998);
-    const isLong = !isBearish;
-
-    const entryPrice = close;
-    const slPrice = isLong ? entryPrice - (myAtr * 1.5) : entryPrice + (myAtr * 1.5);
-    const risk = Math.max(0.0001, Math.abs(entryPrice - slPrice));
-    const tp1Price = isLong ? entryPrice + risk : entryPrice - risk;
-    const tp2Price = isLong ? entryPrice + (risk * 2) : entryPrice - (risk * 2);
-    const tp3Price = isLong ? entryPrice + (risk * 3) : entryPrice - (risk * 3);
-
-    const result = {
-      symbol,
-      price: close,
-      emaFast,
-      emaSlow,
-      vwap: myVwap,
-      atr: myAtr,
-      isLong,
-      entryPrice,
-      sl: slPrice,
-      tp1: tp1Price,
-      tp2: tp2Price,
-      tp3: tp3Price
-    };
-
-    checkEmaVwapAlerts(result);
-    return result;
+    // تنبيه EMA9/VWAP القديم بيشتغل على نفس أرقام المحرك
+    checkEmaVwapAlerts(live);
+    return live;
   }
 
   function playAlertTone() {
@@ -633,19 +595,23 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
   }
   injectChartHudStyles();
 
+  // ===========================================================================
+  // [تعديل 3 من 3] بطاقة الإشارة بتقرأ من المحرك (سكور/اتجاه/حالة/مستويات)
+  // ===========================================================================
   function buildSignalFromInputsOrData(sym, customData, pineLive) {
     const cleanSym = String(sym || '').trim().toUpperCase();
-    if (!pineLive) {
-      const cached = getCachedStockForSym(cleanSym);
-      if (cached) {
-        pineLive = computePineFromStockRow(cleanSym, { price: cached.price, changePct: cached.chg });
-      } else if (customData && isNum(customData.price)) {
-        pineLive = computePineFromStockRow(cleanSym, customData);
-      }
-    }
+    if (!pineLive) pineLive = computePineFromStockRow(cleanSym, customData);
 
-    if (pineLive && isNum(pineLive.price)) {
+    if (pineLive && pineLive.ok && isNum(pineLive.price)) {
       const dec = pineLive.price < 1 ? 4 : 2;
+      const stateBadge = pineLive.signalNow
+        ? '🟢 إشارة شراء على آخر شمعة مكتملة'
+        : pineLive.position
+          ? '📌 صفقة مفتوحة'
+          : pineLive.trend === 'BEAR'
+            ? '🔴 اتجاه هابط (الاستراتيجية شراء بس)'
+            : '⚪ مفيش إشارة — المستويات مرجعية';
+
       return {
         symbol: cleanSym,
         price: pineLive.entryPrice,
@@ -655,16 +621,73 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
         sl: pineLive.sl,
         isLong: pineLive.isLong,
         pineLive: pineLive,
-        setupName: 'EMA 9 (Red) / 200 (Blue) + VWAP (Green)',
-        label: pineLive.isLong ? '🟢 BUY' : '🔴 SELL',
+        setupName: 'Scalp Pro v9.4 — شموع 1m حقيقية',
+        label: pineLive.label,
         cosmicSignals: [
-          `🔴 EMA 9: $${fmt(pineLive.emaFast, dec)}`,
-          `🔵 EMA 200: $${fmt(pineLive.emaSlow, dec)}`,
-          `🟢 VWAP: $${fmt(pineLive.vwap, dec)}`
+          stateBadge,
+          `سكور ${pineLive.score}/${pineLive.scoreMin}`,
+          `EMA9 $${fmt(pineLive.emaFast, dec)}`,
+          `EMA21 $${fmt(pineLive.emaSlow, dec)}`,
+          `VWAP $${fmt(pineLive.vwap, dec)}`,
+          `ATR ${fmt(pineLive.atr, 3)}`,
+          `RVOL ${fmt(pineLive.rvol, 2)}x`,
+          `ADX ${fmt(pineLive.adx, 1)}`,
+          pineLive.lastBarTime
+            ? `آخر شمعة ${new Date(pineLive.lastBarTime).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'America/New_York' })} ET`
+            : 'آخر شمعة —'
         ]
       };
     }
     return null;
+  }
+
+  // ---- السعر اللحظي (TradingView عبر /scan) — بيتحدث كل 5 ثواني ----
+  let livePxTimer = null;
+  let livePxSym = '';
+  function stopLivePrice() {
+    if (livePxTimer) { clearInterval(livePxTimer); livePxTimer = null; }
+  }
+  async function fetchLiveRow(sym) {
+    const base = getWorkerBase();
+    const res = await fetch(base + '/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filters: [{ left: 'name', operation: 'equal', right: sym }],
+        columns: ['name', 'close', 'change', 'volume', 'VWAP', 'relative_volume_10d_calc'],
+        range: [0, 5]
+      })
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    const row = (j.data || []).find(function (r) {
+      return String(r.symbol || r.name || '').toUpperCase().split(':').pop() === sym;
+    });
+    return row || null;
+  }
+  function startLivePrice(sym) {
+    if (livePxSym === sym && livePxTimer) return;
+    stopLivePrice();
+    livePxSym = sym;
+    const tick = async function () {
+      const chip = document.getElementById('livePxChip');
+      if (!chip) { stopLivePrice(); return; }
+      if (document.hidden) return;
+      try {
+        const row = await fetchLiveRow(sym);
+        if (!row) return;
+        const px = Number(row.price);
+        if (!(px > 0)) return;
+        const dec = px < 1 ? 4 : 2;
+        const chg = Number(row.changePct);
+        const arrow = chg > 0 ? '▲' : chg < 0 ? '▼' : '•';
+        const col = chg > 0 ? '#22c55e' : chg < 0 ? '#ef4444' : '#94a3b8';
+        chip.innerHTML = '<span dir="ltr">$' + fmt(px, dec) + '</span>'
+          + ' <span style="color:' + col + '" dir="ltr">' + arrow + ' ' + fmt(Math.abs(chg), 2) + '%</span>';
+      } catch (e) {}
+    };
+    tick();
+    livePxTimer = setInterval(tick, 5000);
   }
 
   function renderFloatingPineLabel(sig) {
@@ -717,6 +740,7 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
         <div class="d-flex justify-content-between align-items-center pb-2 mb-2 border-bottom">
           <div class="d-flex align-items-center gap-2">
             <span class="badge bg-primary fs-6">${esc(cleanSym)}</span>
+            <span class="badge bg-dark" id="livePxChip" title="السعر اللحظي" dir="ltr">—</span>
             <span class="badge ${sig.isLong ? 'bg-success' : 'bg-danger'}">${esc(sig.label)}</span>
             <span class="small text-body-secondary">الإستراتيجية: <b class="text-info">${esc(sig.setupName)}</b></span>
           </div>
@@ -751,6 +775,7 @@ alertcondition(fakeDn, "Fake Breakout DOWN", "اختراق وهمي لأسفل �
       </div>
     `;
 
+    startLivePrice(cleanSym);
     updateBreakoutUI(cleanSym);
 
     document.getElementById('copyPineScriptBtn')?.addEventListener('click', function () {

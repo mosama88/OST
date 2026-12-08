@@ -47,71 +47,38 @@ const KNOWN_TICKERS_META = {
   CVX:  { sectorAr: 'طاقة ونفط وغاز', sharia: 'halal', reason: 'قطاع الطاقة والنفط مباح ونسبة الديون مقبولة' }
 };
 
-// ترجمة وتصنيف القطاع إلى العربية
 function translateSectorToArabic(rawSector, rawIndustry, companyName, sym) {
   const cleanSym = String(sym || '').toUpperCase();
   if (KNOWN_TICKERS_META[cleanSym] && KNOWN_TICKERS_META[cleanSym].sectorAr) {
     return KNOWN_TICKERS_META[cleanSym].sectorAr;
   }
-
   const text = `${rawSector || ''} ${rawIndustry || ''} ${companyName || ''}`.toLowerCase();
   if (!text.trim()) return 'غير محدد';
-
-  if (/pharma|biotech|drug|therapeutics|medical|health|hospital|clinic|diagnostics|bioscience|life science|oncology|gene|vaccine/.test(text)) {
-    return 'أدوية ورعاية صحية';
-  }
-  if (/semiconductor|chip|software|cloud|cyber|tech|computer|electronic|artificial intelligence|information technology|internet|saas|data|digital/.test(text)) {
-    return 'تكنولوجيا وبرمجيات';
-  }
-  if (/bank|financial|finance|lending|credit|mortgage|insurance|reinsurance|capital market|brokerage|investment/.test(text)) {
-    return 'بنوك وخدمات مالية';
-  }
-  if (/oil|gas|petroleum|energy|solar|wind|renewable|drilling|pipeline|fuel/.test(text)) {
-    return 'طاقة ونفط';
-  }
-  if (/auto|vehicle|car|ev |motor|truck|aviation|aerospace|airline|shipping|transport|logistics|freight|marine/.test(text)) {
-    return 'سيارات ونقل ولوجستيات';
-  }
-  if (/retail|e-commerce|store|supermarket|consumer|apparel|fashion|footwear|food|beverage|restaurant|household/.test(text)) {
-    return 'تجزئة وسلع استهلاكية';
-  }
-  if (/mining|gold|silver|copper|steel|aluminum|chemical|materials|metal|lithium/.test(text)) {
-    return 'تعدين ومواد أساسية';
-  }
-  if (/real estate|reit|property|construction|building|housing/.test(text)) {
-    return 'عقارات وإنشاءات';
-  }
-  if (/telecom|wireless|5g|communication|media|entertainment|gaming|broadcast/.test(text)) {
-    return 'اتصالات وإعلام';
-  }
-  if (/industrial|machinery|manufacturing|engineering|defense|robotics|equipment/.test(text)) {
-    return 'صناعات ومعدات';
-  }
-  if (/utility|utilities|electric|water|power/.test(text)) {
-    return 'مرافق وخدمات عامة';
-  }
-
+  if (/pharma|biotech|drug|therapeutics|medical|health|hospital|clinic|diagnostics|bioscience|life science|oncology|gene|vaccine/.test(text)) return 'أدوية ورعاية صحية';
+  if (/semiconductor|chip|software|cloud|cyber|tech|computer|electronic|artificial intelligence|information technology|internet|saas|data|digital/.test(text)) return 'تكنولوجيا وبرمجيات';
+  if (/bank|financial|finance|lending|credit|mortgage|insurance|reinsurance|capital market|brokerage|investment/.test(text)) return 'بنوك وخدمات مالية';
+  if (/oil|gas|petroleum|energy|solar|wind|renewable|drilling|pipeline|fuel/.test(text)) return 'طاقة ونفط';
+  if (/auto|vehicle|car|ev |motor|truck|aviation|aerospace|airline|shipping|transport|logistics|freight|marine/.test(text)) return 'سيارات ونقل ولوجستيات';
+  if (/retail|e-commerce|store|supermarket|consumer|apparel|fashion|footwear|food|beverage|restaurant|household/.test(text)) return 'تجزئة وسلع استهلاكية';
+  if (/mining|gold|silver|copper|steel|aluminum|chemical|materials|metal|lithium/.test(text)) return 'تعدين ومواد أساسية';
+  if (/real estate|reit|property|construction|building|housing/.test(text)) return 'عقارات وإنشاءات';
+  if (/telecom|wireless|5g|communication|media|entertainment|gaming|broadcast/.test(text)) return 'اتصالات وإعلام';
+  if (/industrial|machinery|manufacturing|engineering|defense|robotics|equipment/.test(text)) return 'صناعات ومعدات';
+  if (/utility|utilities|electric|water|power/.test(text)) return 'مرافق وخدمات عامة';
   return rawSector || rawIndustry || 'شركات عامة';
 }
 
-// الفحص الشرعي للسهم حسب النشاط والنسب المالية (معيار AAOIFI: الديون < 33% من القيمة السوقية)
 function evaluateShariaCompliance(data) {
   const cleanSym = String(data.sym || '').toUpperCase();
   const combinedText = `${data.activity || ''} ${data.industry || ''} ${data.name || ''}`.toLowerCase();
 
-  // 1. فحص القائمة المعرفة مسبقاً للأسهم الكبرى
   if (KNOWN_TICKERS_META[cleanSym]) {
     const preset = KNOWN_TICKERS_META[cleanSym];
-    if (preset.sharia === 'halal') {
-      return { status: 'halal', label: '✅ حلال (متوافق شرعاً)', badgeClass: 'bg-success text-white', reason: preset.reason };
-    }
-    if (preset.sharia === 'haram') {
-      return { status: 'haram', label: '🚫 حرام (غير متوافق)', badgeClass: 'bg-danger text-white', reason: preset.reason };
-    }
+    if (preset.sharia === 'halal') return { status: 'halal', label: '✅ حلال (متوافق شرعاً)', badgeClass: 'bg-success text-white', reason: preset.reason };
+    if (preset.sharia === 'haram') return { status: 'haram', label: '🚫 حرام (غير متوافق)', badgeClass: 'bg-danger text-white', reason: preset.reason };
     return { status: 'doubtful', label: '⚠️ مختلط (يحتاج تطهير)', badgeClass: 'bg-warning text-dark', reason: preset.reason };
   }
 
-  // 2. فحص الأنشطة المحرمة قطعيًا في الشريعة الإسلامية
   const haramPatterns = [
     { rx: /bank|bancorp|lending|mortgage|credit services|thrift|interest|loan|saving/i, reason: 'نشاط بنكي أو تمويلي ربوي' },
     { rx: /insurance|reinsurance|life insurance|underwriting/i, reason: 'نشاط تأمين تجاري تقليدي غير متوافق شرعاً' },
@@ -122,73 +89,34 @@ function evaluateShariaCompliance(data) {
     { rx: /adult entertainment|nightclub/i, reason: 'ترفيه غير متوافق مع الشريعة' },
     { rx: /weapons|ammunition|firearms/i, reason: 'صناعة أسلحة هجومية' }
   ];
-
   for (const item of haramPatterns) {
     if (item.rx.test(combinedText)) {
-      return {
-        status: 'haram',
-        label: '🚫 حرام (نشاط محرم)',
-        badgeClass: 'bg-danger text-white',
-        reason: item.reason
-      };
+      return { status: 'haram', label: '🚫 حرام (نشاط محرم)', badgeClass: 'bg-danger text-white', reason: item.reason };
     }
   }
 
-  // 3. فحص الأنشطة المختلطة (سينما، فنادق، إعلام ترفيهي، دفاع)
   const doubtfulPatterns = [
     { rx: /hotel|resort|cruise|hospitality/i, reason: 'قطاع فنادق ومنتجعات قد يتضمن إيرادات غير متوافقة' },
     { rx: /movie|cinema|broadcasting|music|streaming|entertainment/i, reason: 'نشاط إعلامي وترفيهي مختلط يحتاج مراجعة القوائم المالية' },
     { rx: /financial|capital|asset management|brokerage|exchange/i, reason: 'خدمات مالية تحتاج التحقق من خلوها من الفوائد الربوية' }
   ];
-
   for (const item of doubtfulPatterns) {
     if (item.rx.test(combinedText)) {
-      return {
-        status: 'doubtful',
-        label: '⚠️ مشبوه / مختلط',
-        badgeClass: 'bg-warning text-dark',
-        reason: item.reason
-      };
+      return { status: 'doubtful', label: '⚠️ مشبوه / مختلط', badgeClass: 'bg-warning text-dark', reason: item.reason };
     }
   }
 
-  // 4. فحص نسبة الديون إلى القيمة السوقية (إذا توفرت من الـ Scanner)
   if (isFinite(data.totalDebt) && isFinite(data.mc) && data.mc > 0) {
     const debtRatio = (data.totalDebt / data.mc) * 100;
-    if (debtRatio > 33) {
-      return {
-        status: 'haram',
-        label: `🚫 غير متوافق (الديون ${debtRatio.toFixed(0)}%)`,
-        badgeClass: 'bg-danger text-white',
-        reason: `النشاط مباح لكن نسبة الديون للقيمة السوقية (${debtRatio.toFixed(1)}%) تتجاوز الحد الشرعي (33%)`
-      };
-    }
-    if (debtRatio > 28) {
-      return {
-        status: 'doubtful',
-        label: `⚠️ مختلط (ديون ${debtRatio.toFixed(0)}%)`,
-        badgeClass: 'bg-warning text-dark',
-        reason: `نسبة الديون (${debtRatio.toFixed(1)}%) قريبة من الحد الشرعي الأقصى (33%)`
-      };
-    }
+    if (debtRatio > 33) return { status: 'haram', label: `🚫 غير متوافق (الديون ${debtRatio.toFixed(0)}%)`, badgeClass: 'bg-danger text-white', reason: `نسبة الديون (${debtRatio.toFixed(1)}%) تتجاوز الحد الشرعي (33%)` };
+    if (debtRatio > 28) return { status: 'doubtful', label: `⚠️ مختلط (ديون ${debtRatio.toFixed(0)}%)`, badgeClass: 'bg-warning text-dark', reason: `نسبة الديون (${debtRatio.toFixed(1)}%) قريبة من الحد الشرعي (33%)` };
   }
 
-  // 5. إذا كان النشاط في قطاع مباح (تكنولوجيا، أدوية، صناعة، طاقة، تجارة، إلخ)
   if (combinedText.trim().length > 0 && data.sectorAr !== 'غير محدد') {
-    return {
-      status: 'halal',
-      label: '✅ حلال (النشاط مباح)',
-      badgeClass: 'bg-success text-white',
-      reason: 'نشاط الشركة الأساسي مباح شرعاً (يُنصح دائماً بمراجعة نسبة الديون الربع سنوية)'
-    };
+    return { status: 'halal', label: '✅ حلال (النشاط مباح)', badgeClass: 'bg-success text-white', reason: 'نشاط الشركة الأساسي مباح شرعاً (يُنصح بمراجعة نسبة الديون الربع سنوية)' };
   }
 
-  return {
-    status: 'unknown',
-    label: '❓ غير مؤكد (راجع القوائم)',
-    badgeClass: 'bg-secondary text-white',
-    reason: 'لم تتوفر بيانات كافية عن نشاط الشركة الفرعي'
-  };
+  return { status: 'unknown', label: '❓ غير مؤكد (راجع القوائم)', badgeClass: 'bg-secondary text-white', reason: 'لم تتوفر بيانات كافية عن نشاط الشركة' };
 }
 
 /* ============================================================
@@ -199,13 +127,11 @@ function calc() {
   msg.textContent = ''; res.innerHTML = ''; sc.hidden = true;
 
   const p = numVal('buy'), s = numVal('sell'), fb = numVal('fbf') || 0, pb = numVal('fbp') || 0, fs = numVal('fsf') || 0, ps = numVal('fsp') || 0;
-
   if (!(p > 0)) { msg.textContent = 'اكتب سعر الشراء أو اضغط على سهم من الاسكانر.'; return }
 
   let sh = $('mode').value === 'budget' ? (numVal('budget') - fb) / (p * (1 + pb / 100)) : numVal('shares');
   if (!isFinite(sh)) sh = 0;
   sh = Math.floor(sh);
-
   if (!(sh > 0)) { msg.textContent = 'المبلغ غير كافٍ لشراء سهم واحد بعد العمولة.'; return }
 
   const val = sh * p, cb = fb + val * pb / 100, inn = val + cb;
@@ -213,9 +139,9 @@ function calc() {
   const be = (inn + fs) / (sh * (1 - ps / 100));
   const dec = p < 1 ? 4 : 2;
 
-  const box = (l, v, c, bgClass = '') => `<div class="col-6 col-md-4 col-lg-3"><div class="p-2 rounded ${bgClass || 'bg-body-tertiary'} border h-100"><small class="text-body-secondary d-block">${l}</small><b class="fs-6 ${c || ''}" dir="ltr">${v}</b></div></div>`;
+  const box = (l, v, c, bgClass = '') => `<div class="col-6 col-md-4 col-lg-3"><div class="stat-box ${bgClass}"><span class="stat-label">${l}</span><b class="stat-value ${c || ''}">${v}</b></div></div>`;
 
-  let h = box('عدد الأسهم', fNum(sh, 0), '', 'bg-success text-white')
+  let h = box('عدد الأسهم', fNum(sh, 0), '', 'highlight')
     + box('قيمة الشراء', '$' + fNum(val, 2))
     + box('إجمالي التكلفة بالعمولة', '$' + fNum(inn, 2))
     + box('سعر التعادل (Break-even)', '$' + fNum(be, 4));
@@ -225,8 +151,8 @@ function calc() {
   if (s > 0) {
     const r = out(s);
     h += box('إجمالي البيع', '$' + fNum(r.rev, 2))
-      + box('صافي الربح / الخسارة', sg(r.net, 2) + ' $', r.net >= 0 ? 'up' : 'dn')
-      + box('نسبة العائد (ROI)', sg(r.pct, 2) + '%', r.net >= 0 ? 'up' : 'dn');
+      + box('صافي الربح / الخسارة', sg(r.net, 2) + ' $', '', r.net >= 0 ? 'up' : 'dn')
+      + box('نسبة العائد (ROI)', sg(r.pct, 2) + '%', '', r.net >= 0 ? 'up' : 'dn');
   }
   res.innerHTML = h;
 
@@ -279,7 +205,6 @@ function renderQuoteCard(data) {
   const priceDec = data.price < 1 ? 4 : 2;
   const pcDec = (data.pc && data.pc < 1) ? 4 : 2;
 
-  // استخراج التصنيف العربي والحكم الشرعي
   const sectorAr = translateSectorToArabic(data.activity, data.industry, data.name, data.sym);
   data.sectorAr = sectorAr;
   const sharia = evaluateShariaCompliance(data);
@@ -303,11 +228,11 @@ function renderQuoteCard(data) {
       <small>📌 <b>تفاصيل الحكم الشرعي:</b> ${sharia.reason}</small>
     </div>
     <div class="row g-2 small">
-      <div class="col-6 col-sm-4 col-md-2"><span class="text-body-secondary d-block">إغلاق أمس (Prev Close):</span><b dir="ltr">${data.pc != null ? '$' + fNum(data.pc, pcDec) : '—'}</b></div>
-      <div class="col-6 col-sm-4 col-md-2"><span class="text-body-secondary d-block">الفوليوم (Volume):</span><b dir="ltr">${data.vol != null ? fBig(data.vol) : '—'} (${data.vol != null ? Math.round(data.vol).toLocaleString('en-US') : '—'})</b></div>
-      <div class="col-6 col-sm-4 col-md-3"><span class="text-body-secondary d-block">الأسهم الحرة (Free Float):</span><b class="text-warning" dir="ltr">${data.floatShares != null ? fBig(data.floatShares) + (data.floatPct ? ` (${fNum(data.floatPct, 1)}%)` : '') : '—'}</b></div>
-      <div class="col-6 col-sm-4 col-md-2"><span class="text-body-secondary d-block">القيمة السوقية (M.Cap):</span><b dir="ltr">${data.mc != null ? '$' + fBig(data.mc) : '—'}</b></div>
-      <div class="col-12 col-sm-8 col-md-3"><span class="text-body-secondary d-block">العرض والطلب (Bid / Ask):</span><b dir="ltr">Bid: ${data.bid != null ? '$' + fNum(data.bid, priceDec) : '—'} | Ask: ${data.ask != null ? '$' + fNum(data.ask, priceDec) : '—'}</b></div>
+      <div class="col-6 col-sm-4 col-md-2"><span class="text-body-secondary d-block">إغلاق أمس:</span><b dir="ltr">${data.pc != null ? '$' + fNum(data.pc, pcDec) : '—'}</b></div>
+      <div class="col-6 col-sm-4 col-md-2"><span class="text-body-secondary d-block">الفوليوم:</span><b dir="ltr">${data.vol != null ? fBig(data.vol) : '—'}</b></div>
+      <div class="col-6 col-sm-4 col-md-3"><span class="text-body-secondary d-block">الأسهم الحرة:</span><b class="text-warning" dir="ltr">${data.floatShares != null ? fBig(data.floatShares) + (data.floatPct ? ` (${fNum(data.floatPct, 1)}%)` : '') : '—'}</b></div>
+      <div class="col-6 col-sm-4 col-md-2"><span class="text-body-secondary d-block">القيمة السوقية:</span><b dir="ltr">${data.mc != null ? '$' + fBig(data.mc) : '—'}</b></div>
+      <div class="col-12 col-sm-8 col-md-3"><span class="text-body-secondary d-block">Bid / Ask:</span><b dir="ltr">Bid: ${data.bid != null ? '$' + fNum(data.bid, priceDec) : '—'} | Ask: ${data.ask != null ? '$' + fNum(data.ask, priceDec) : '—'}</b></div>
     </div>
   `;
 }
@@ -320,7 +245,13 @@ function saveStockToCache(data) {
   } catch (e) { }
 }
 
-/* ---------- Fetch Quote + Supplemental Scan Data ---------- */
+/* ============================================================
+   ✅ Fetch Quote + Supplemental Scan Data (FIXED)
+   - tries /, /quote, /?ticker, /SYM (all alias to /quote on Worker)
+   - falls back to /scan (TradingView) if missing sector/float
+   - finally tries /quotes (batch) for live bid/ask
+   - throws ONLY after all attempts
+============================================================ */
 async function fetchFullStockData(sym) {
   const base = $('api').value.trim().replace(/\/+$/, '');
   const s = encodeURIComponent(sym);
@@ -359,6 +290,7 @@ async function fetchFullStockData(sym) {
     ask: quoteJson ? dig(quoteJson, ['ask', 'askPrice']) : null
   };
 
+  // ---- Fallback 1: /scan (TradingView full snapshot) ----
   if (data.price == null || data.floatShares == null || !data.activity || data.pc == null) {
     try {
       const scanRes = await fetch(base + '/scan', {
@@ -366,7 +298,6 @@ async function fetchFullStockData(sym) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           filters: [{ left: 'name', operation: 'equal', right: sym }],
-          columns: ['name', 'description', 'close', 'change', 'volume', 'market_cap_basic', 'float_shares_outstanding', 'sector', 'industry', 'total_debt'],
           range: [0, 5]
         })
       });
@@ -392,11 +323,39 @@ async function fetchFullStockData(sym) {
     } catch (e) { }
   }
 
+  // derive prev close if still missing
   if (data.pc == null && data.price != null && data.chg != null) {
     data.pc = data.price / (1 + (data.chg / 100));
   }
 
-  if (data.price == null) throw new Error(lastErr || 'لم يتم العثور على بيانات السهم');
+  // ---- Fallback 2: /quotes (batch — array format) ----
+  // ✅ FIX: data is an ARRAY, find by symbol. Field is previousClose.
+  // Useful for bid/ask that /quote sometimes returns null (TradingView).
+  try {
+    const qRes = await fetch(base + '/quotes?symbols=' + s);
+    if (qRes.ok) {
+      const qj = await qRes.json();
+      const arr = Array.isArray(qj.data) ? qj.data : [];
+      const q = arr.find(item => String(item.symbol || '').toUpperCase() === sym);
+      if (q) {
+        if (q.price > 0) data.price = q.price;
+        if (q.previousClose > 0) {
+          data.pc = q.previousClose;
+          data.chg = (q.price / q.previousClose - 1) * 100;
+        }
+        if (q.bid != null && q.bid > 0) data.bid = q.bid;
+        if (q.ask != null && q.ask > 0) data.ask = q.ask;
+        if (data.vol == null && q.volume > 0) data.vol = q.volume;
+        if (data.mc == null && q.marketCap > 0) data.mc = q.marketCap;
+        if (data.floatShares == null && q.floatShares > 0) data.floatShares = q.floatShares;
+      }
+    }
+  } catch (e) { console.warn('live quote failed', e); }
+
+  // ---- Final validation (ONLY after all attempts) ----
+  if (data.price == null) {
+    throw new Error(lastErr || 'لم يتم العثور على بيانات السهم في أي مصدر');
+  }
   return data;
 }
 
@@ -440,7 +399,6 @@ if ($('get')) {
 
 if ($('sym')) $('sym').addEventListener('keydown', e => { if (e.key === 'Enter') $('get').click(); });
 
-// Clear Cache Button
 if ($('clearCache')) {
   $('clearCache').addEventListener('click', () => {
     try {
@@ -459,12 +417,28 @@ if ($('clearCache')) {
   });
 }
 
-// Restore Cached Symbol & Quote on Page Load
+/* ============================================================
+   ✅ Restore Cache with API URL migration
+   - if localStorage has old API URL (small-disk), force-swap
+   - to the new merged Worker (falling-wildflower)
+============================================================ */
 (function restoreCache() {
   try {
-    const savedApi = localStorage.getItem('mh_api');
-    if (savedApi) $('api').value = savedApi;
-    $('api').addEventListener('change', () => localStorage.setItem('mh_api', $('api').value.trim()));
+    const NEW_BASE = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev';
+    const apiInput = $('api');
+    if (apiInput) {
+      const savedApi = localStorage.getItem('mh_api');
+      const isOld = savedApi && !savedApi.includes('falling-wildflower');
+      if (isOld) {
+        localStorage.setItem('mh_api', NEW_BASE);
+        apiInput.value = NEW_BASE;
+      } else if (savedApi) {
+        apiInput.value = savedApi;
+      } else {
+        apiInput.value = NEW_BASE;
+      }
+      apiInput.addEventListener('change', () => localStorage.setItem('mh_api', apiInput.value.trim()));
+    }
 
     const savedSym = localStorage.getItem(CACHE_SYM_KEY);
     const savedQuote = localStorage.getItem(CACHE_QUOTE_KEY);

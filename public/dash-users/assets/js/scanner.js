@@ -426,8 +426,8 @@
         if (q && s.symbol.toUpperCase().indexOf(q) === -1) return false;
         var longOnly = ['losers', 'halt', 'flush', 'falling'].indexOf(p.id) === -1;
         if (longOnly && !isHealthy(s)) return false;
-        
-        
+
+
         return p.test(s);
       }).sort(p.sort);
 
@@ -733,7 +733,7 @@
 
   function getWorkerBase() {
     var apiInput = getEl('api'); var b = (apiInput && apiInput.value ? apiInput.value : '').trim().replace(/\/+$/, '');
-    if (!b) b = 'https://small-disk-18d3stock-proxy.osamaanit.workers.dev';
+    if (!b) b = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev';
     if (!/^https?:\/\//i.test(b)) b = 'https://' + b; return b;
   }
 
@@ -742,7 +742,7 @@
       .then(function (r) { return r.json().then(function (j) { if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status)); return j.data || []; }); });
   }
 
-  var QUOTE_BASE_DEFAULT = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev'; var quoteFeed = null;
+  var QUOTE_BASE_DEFAULT = 'https://falling-wildflower-192ebid-ask.osamaanit.workers.dev/'; var quoteFeed = null;
   function getQuoteBase() { var b = ''; try { b = localStorage.getItem('quoteBase') || ''; } catch (e) {} b = (b || QUOTE_BASE_DEFAULT).trim().replace(/\/+$/, ''); if (!/^https?:\/\//i.test(b)) b = 'https://' + b; return b; }
 
   function fetchQuotes(symbols) {
