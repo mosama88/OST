@@ -8,7 +8,11 @@ metadata:
 
 # Testing best practices
 
+<<<<<<< HEAD
 This skill provides rules for designing Laravel tests. Each rule file explains what to do and why. Use `search-docs` for Laravel API syntax. Fetch the PHPUnit 12.5.48 documentation at `https://phpunit.de/documentation.html` for PHPUnit API syntax.
+=======
+This skill provides rules for designing Laravel tests. Each rule file explains what to do and why. Use `search-docs` for Laravel API syntax. Fetch the PHPUnit 12.5.45 documentation at `https://phpunit.de/documentation.html` for PHPUnit API syntax.
+>>>>>>> 7c128da274f8a1bd6b98b90e8af4ec57d1a68bf6
 This project uses PHPUnit. Follow the corresponding guidance in each rule.
 
 ## Consistency first

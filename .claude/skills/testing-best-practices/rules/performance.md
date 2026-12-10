@@ -2,7 +2,11 @@
 
 These settings apply to the project and CI, not to individual tests. Read `rules/isolation.md` for choices within a test.
 
+<<<<<<< HEAD
 Fetch the PHPUnit 12.5.48 documentation at `https://phpunit.de/documentation.html` for PHPUnit options that make test runs faster.
+=======
+Fetch the PHPUnit 12.5.45 documentation at `https://phpunit.de/documentation.html` for PHPUnit options that make test runs faster.
+>>>>>>> 7c128da274f8a1bd6b98b90e8af4ec57d1a68bf6
 Verify each flag in the documentation before adding it to CI.
 
 Measure before changing a setting. Find the slow test first, and apply a project-wide setting only after identifying the costly work.

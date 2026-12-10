@@ -27,4 +27,8 @@
 
   <script src="{{ asset('dash-users') }}/assets/js/stock-sync.js"></script>
 
+  <script src="{{ asset('dash-users') }}/assets/js/Spoof-detector.js"></script>
+  
+  <script src="{{ asset('dash-users') }}/assets/js/scalp-pro-engine.js"></script>
+
   @stack('js')
